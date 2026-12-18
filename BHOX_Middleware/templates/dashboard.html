@@ -1779,26 +1779,6 @@
                 </div>
             </div>
 
-            <!-- Duplicates -->
-            <div class="card">
-                <h2>Duplicates</h2>
-                <div class="stat-item">
-                    <span class="stat-label">Total Duplicates</span>
-                    <span class="stat-value" id="duplicates-total">-</span>
-                </div>
-                <div class="stat-item">
-                    <span class="stat-label">Customers</span>
-                    <span class="stat-value" id="duplicates-customers">-</span>
-                </div>
-                <div class="stat-item">
-                    <span class="stat-label">Products</span>
-                    <span class="stat-value" id="duplicates-products">-</span>
-                </div>
-                <div class="stat-item">
-                    <span class="stat-label">Invoices</span>
-                    <span class="stat-value" id="duplicates-invoices">-</span>
-                </div>
-            </div>
         </div>
 
         <!-- Data Tables -->
@@ -2091,48 +2071,20 @@
             </div>
         </div>
 
-        <!-- Manual Actions -->
+        <!-- Live Terminal (safe: reads only the tail of today's dated log) -->
         <div class="card">
-            <h2>Manual Actions</h2>
-            <div class="action-buttons">
-                <button class="action-button" onclick="triggerFetch('customers')">Fetch Customers</button>
-                <button class="action-button" onclick="triggerFetch('products')">Fetch Products</button>
-                <button class="action-button" onclick="triggerFetch('invoices')">Fetch Invoices</button>
-                <button class="action-button" onclick="triggerSync()">Sync to Catalytics</button>
-            </div>
-        </div>
-
-        <!-- Terminal Output -->
-        <div class="card">
-            <h2>Terminal Output</h2>
-            <p style="color: #666; margin-bottom: 10px;">Live terminal output from fetch and sync operations</p>
-
+            <h2>Live Terminal</h2>
+            <p style="color: #666; margin-bottom: 10px;">Live activity from fetch and sync operations</p>
             <div id="terminal-output" style="
-                background: #0d1117;
-                color: #00ff00;
-                padding: 15px;
-                border-radius: 5px;
-                font-family: 'Courier New', monospace;
-                font-size: 12px;
-                max-height: 400px;
-                min-height: 200px;
-                overflow-y: auto;
-                white-space: pre-wrap;
-                word-wrap: break-word;
-                border: 2px solid #30363d;
-                box-shadow: inset 0 0 5px rgba(0,0,0,0.3);
-                margin-bottom: 10px;
-                line-height: 1.4;
+                background: #0d1117; color: #00ff00; padding: 15px; border-radius: 5px;
+                font-family: 'Courier New', monospace; font-size: 12px;
+                max-height: 360px; min-height: 180px; overflow-y: auto;
+                white-space: pre-wrap; word-wrap: break-word; border: 2px solid #30363d;
+                box-shadow: inset 0 0 5px rgba(0,0,0,0.3); margin-bottom: 10px; line-height: 1.4;
             ">Waiting for operations...</div>
-
             <div style="display: flex; gap: 10px;">
-
-                <button class="btn btn-secondary" onclick="refreshTerminalOutput()" style="flex: 1;">
-                     Refresh Logs
-                </button>
-                <button class="btn btn-danger" onclick="clearTerminalLogs()" style="flex: 1;">
-                     Clear Logs
-                </button>
+                <button class="btn btn-secondary" onclick="refreshTerminalOutput()" style="flex: 1;">Refresh</button>
+                <button class="btn btn-danger" onclick="clearTerminalLogs()" style="flex: 1;">Clear</button>
             </div>
         </div>
 
@@ -2183,198 +2135,11 @@
             </div>
         </div>
 
-        <!-- Data Verification -->
-        <div class="card">
-            <h2>Data Verification</h2>
-            <p style="color: #666; margin-bottom: 20px;">Verify data consistency between SQLite and Catalytics</p>
-
-            <!-- Verification Button -->
-            <div style="margin-bottom: 20px;">
-                <button class="btn btn-primary" onclick="runDataMatcher()" id="btnVerifyData" style="width: 100%;">
-                     Verify Data Matching
-                </button>
-            </div>
-
-            <!-- Results Container -->
-            <div id="matchResultsContainer" style="display: none;">
-                <div id="matchResults"></div>
-            </div>
-        </div>
-
-        <!-- Diagnostics -->
-        <div class="card">
-            <h2>System Diagnostics</h2>
-            <p style="color: #666; margin-bottom: 20px;">System health check and statistics</p>
-
-            <!-- Refresh Button -->
-            <div style="margin-bottom: 20px;">
-                <button class="btn btn-secondary" onclick="fetchDiagnostics()" id="btnDiagnostics" style="width: 100%;">
-                     Refresh Diagnostics
-                </button>
-            </div>
-
-            <!-- Diagnostics Container -->
-            <div id="diagnosticsContainer">
-                <div style="text-align: center; padding: 20px; color: #999;">Click refresh to load diagnostics</div>
-            </div>
-        </div>
-
-        <!-- Activity Timeline -->
-        <div class="card">
-            <h2>Recent Activity</h2>
-            <div class="activity-container" id="activityContainer">
-                <div style="text-align: center; padding: 40px; color: #999;">Loading activity...</div>
-            </div>
-        </div>
-
-        <!-- Data Mapping Info -->
-        <div class="card">
-            <h2>Data Mapping: Tally  Catalytics</h2>
-            <p style="color: #666; margin-bottom: 20px;">Fields fetched from Tally and synced to Catalytics backend</p>
-
-            <!-- Customer Data Mapping -->
-            <div class="data-mapping-section">
-                <h3>Customer Data</h3>
-                <div class="mapping-flow">
-                    <div class="mapping-box">
-                        <h4>From Tally</h4>
-                        <ul class="field-list">
-                            <li><code>NAME</code> - Customer name</li>
-                            <li><code>GSTIN</code> - GST number</li>
-                            <li><code>PAN</code> - PAN card</li>
-                            <li><code>ADDRESS</code> - Full address</li>
-                            <li><code>STATE</code> - State name</li>
-                            <li><code>PINCODE</code> - Postal code</li>
-                            <li><code>MOBILE</code> - Phone number</li>
-                            <li><code>EMAIL</code> - Email address</li>
-                        </ul>
-                    </div>
-                    <div class="mapping-arrow"></div>
-                    <div class="mapping-box">
-                        <h4>SQLite Middleware</h4>
-                        <ul class="field-list">
-                            <li>Normalized fields</li>
-                            <li>Duplicate prevention</li>
-                            <li>Sync status tracking</li>
-                            <li>Error logging</li>
-                        </ul>
-                    </div>
-                    <div class="mapping-arrow"></div>
-                    <div class="mapping-box">
-                        <h4>To Catalytics</h4>
-                        <ul class="field-list">
-                            <li>Full Tally ledger JSON</li>
-                            <li><code>/import/tally-customer-payload/</code></li>
-                            <li>Customer model created</li>
-                            <li>PostgreSQL storage</li>
-                        </ul>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Product Data Mapping -->
-            <div class="data-mapping-section">
-                <h3>Product Data</h3>
-                <div class="mapping-flow">
-                    <div class="mapping-box">
-                        <h4>From Tally</h4>
-                        <ul class="field-list">
-                            <li><code>NAME</code> - Product name</li>
-                            <li><code>HSNCODE</code> - HSN code</li>
-                            <li><code>BASEUNITS</code> - Unit (kg, nos)</li>
-                            <li><code>STANDARDPRICE</code> - Rate/Price</li>
-                            <li><code>PARENT</code> - Category</li>
-                        </ul>
-                    </div>
-                    <div class="mapping-arrow"></div>
-                    <div class="mapping-box">
-                        <h4>SQLite Middleware</h4>
-                        <ul class="field-list">
-                            <li>Normalized fields</li>
-                            <li>Duplicate prevention</li>
-                            <li>Sync status tracking</li>
-                            <li>Error logging</li>
-                        </ul>
-                    </div>
-                    <div class="mapping-arrow"></div>
-                    <div class="mapping-box">
-                        <h4>To Catalytics</h4>
-                        <ul class="field-list">
-                            <li>Full Tally stock item JSON</li>
-                            <li><code>/import/tally-product-payload/</code></li>
-                            <li>GasType model created</li>
-                            <li>PostgreSQL storage</li>
-                        </ul>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Invoice Data Mapping -->
-            <div class="data-mapping-section">
-                <h3>Invoice Data</h3>
-                <div class="mapping-flow">
-                    <div class="mapping-box">
-                        <h4>From Tally</h4>
-                        <ul class="field-list">
-                            <li><code>VOUCHERNUMBER</code> - Invoice no</li>
-                            <li><code>DATE</code> - Invoice date</li>
-                            <li><code>PARTYLEDGERNAME</code> - Customer</li>
-                            <li><code>INVENTORY</code> - Line items</li>
-                            <li><code>LEDGERENTRIES</code> - Amounts</li>
-                            <li>Total & Tax calculated</li>
-                        </ul>
-                    </div>
-                    <div class="mapping-arrow"></div>
-                    <div class="mapping-box">
-                        <h4>SQLite Middleware</h4>
-                        <ul class="field-list">
-                            <li>Normalized fields</li>
-                            <li>Items JSON serialized</li>
-                            <li>Sync status tracking</li>
-                            <li>Per-company storage</li>
-                        </ul>
-                    </div>
-                    <div class="mapping-arrow"></div>
-                    <div class="mapping-box">
-                        <h4>To Catalytics</h4>
-                        <ul class="field-list">
-                            <li>Full Tally voucher JSON</li>
-                            <li><code>/import/tally-invoice-payload/</code></li>
-                            <li>DeliveryChallan + LineItems</li>
-                            <li>PostgreSQL storage</li>
-                        </ul>
-                    </div>
-                </div>
-            </div>
-
-            <div
-                style="margin-top: 20px; padding: 16px; background: #f0f9ff; border-left: 4px solid #3b82f6; border-radius: 6px;">
-                <strong> Complete Documentation:</strong>
-                <a href="/DATA_MAPPING.md" target="_blank" style="color: #3b82f6; margin-left: 8px;">View
-                    DATA_MAPPING.md</a>
-                <span style="margin-left: 16px; color: #666;">| Comparison with CO_middleware included</span>
-            </div>
-        </div>
-
-        <!-- Logs -->
-        <div class="logs-container">
-            <div class="logs-header">
-                <h2>Live Logs</h2>
-                <div class="logs-tabs">
-                    <button class="log-tab active" onclick="switchLogTab('main')">Main</button>
-                    <button class="log-tab" onclick="switchLogTab('fetch_master')">Master Data</button>
-                    <button class="log-tab" onclick="switchLogTab('fetch_invoices')">Invoices</button>
-                    <button class="log-tab" onclick="switchLogTab('sync')">Sync</button>
-                </div>
-            </div>
-            <div class="logs-content" id="logs-content">
-                <div class="log-line">Loading logs...</div>
-            </div>
-        </div>
-
         <!-- Last Update -->
         <div class="last-update" id="last-update">Last updated: -</div>
     </div>
+
+    <!-- REMOVED sections: Data Mapping, Data Verification, System Diagnostics, Recent Activity, Live Logs, Manual Actions, Duplicates, old Terminal Output -->
 
     <!-- Record Detail Modal -->
     <div id="recordModal" class="modal">
@@ -2491,52 +2256,10 @@
             }
         }
 
-        function updateDuplicates(duplicates) {
-            document.getElementById('duplicates-total').textContent = duplicates.total;
-            document.getElementById('duplicates-customers').textContent =
-                duplicates.breakdown.customer || 0;
-            document.getElementById('duplicates-products').textContent =
-                duplicates.breakdown.product || 0;
-            document.getElementById('duplicates-invoices').textContent =
-                duplicates.breakdown.invoice || 0;
-        }
+        function updateDuplicates(duplicates) { /* Duplicates card removed — no-op */ }
 
         // Fetch logs
-        async function fetchLogs(type = 'main') {
-            try {
-                const response = await fetch(`/api/logs?type=${type}&lines=50`);
-                const data = await response.json();
-
-                const logsContent = document.getElementById('logs-content');
-                logsContent.innerHTML = '';
-
-                if (data.lines.length === 0) {
-                    logsContent.innerHTML = '<div class="log-line">No logs available</div>';
-                    return;
-                }
-
-                data.lines.forEach(line => {
-                    const div = document.createElement('div');
-                    div.className = 'log-line';
-
-                    if (line.includes('ERROR')) {
-                        div.className += ' error';
-                    } else if (line.includes('WARNING')) {
-                        div.className += ' warning';
-                    } else if (line.includes('INFO')) {
-                        div.className += ' info';
-                    }
-
-                    div.textContent = line;
-                    logsContent.appendChild(div);
-                });
-
-                // Scroll to bottom
-                logsContent.scrollTop = logsContent.scrollHeight;
-            } catch (error) {
-                console.error('Error fetching logs:', error);
-            }
-        }
+        async function fetchLogs(type = 'main') { /* Live Logs section removed — no-op */ }
 
         function switchLogTab(type) {
             currentLogType = type;
@@ -2978,13 +2701,13 @@
             }
         }
 
-        // Auto-update terminal output every 2 seconds
+        // Live terminal auto-refresh every 4s (gentle on low-end PCs; each read is a
+        // tiny tail read, not a whole-file read).
+        refreshTerminalOutput();
         setInterval(() => {
             const terminal = document.getElementById('terminal-output');
-            if (terminal && terminal.parentElement) {
-                refreshTerminalOutput();
-            }
-        }, 2000);
+            if (terminal) refreshTerminalOutput();
+        }, 4000);
 
         // Data table management
         let currentDataTab = 'invoices';
@@ -3040,44 +2763,43 @@
             const invoicesTab = document.getElementById('tab-invoices');
             const customersTab = document.getElementById('tab-customers');
             const productsTab = document.getElementById('tab-products');
+            if (invoicesTab) invoicesTab.textContent = `Invoices/DCs (${pagination.invoices.total})`;
+            if (customersTab) customersTab.textContent = `Customers (${pagination.customers.total})`;
+            if (productsTab) productsTab.textContent = `Products (${pagination.products.total})`;
+        }
 
-            if (invoicesTab) invoicesTab.textContent = `Invoices/DCs (${allInvoices.length})`;
-            if (customersTab) customersTab.textContent = `Customers (${allCustomers.length})`;
-            if (productsTab) productsTab.textContent = `Products (${allProducts.length})`;
+        // Server-side paginated load of ONE tab. Fetches only the current page (never
+        // all rows) with the active search/status filters — keeps the dashboard light
+        // on low-end client PCs.
+        async function loadTab(type) {
+            try {
+                const p = pagination[type];
+                const searchEl = document.getElementById(`${type}-search`);
+                const syncEl = document.getElementById(`${type}-sync-filter`);
+                const search = searchEl ? searchEl.value.trim() : '';
+                const status = syncEl ? syncEl.value : 'all';
+                const url = `/api/data/${type}?page=${p.page}&page_size=${p.pageSize}`
+                    + `&search=${encodeURIComponent(search)}&status=${encodeURIComponent(status)}`;
+                const data = await (await fetch(url)).json();
+                const items = data[type] || [];
+                p.total = data.total || 0;
+                // Clamp page if filters shrank the result set.
+                const totalPages = Math.max(1, Math.ceil(p.total / p.pageSize));
+                if (p.page > totalPages) { p.page = totalPages; }
+                if (type === 'customers') { allCustomers = items; renderCustomersTable(items); }
+                else if (type === 'products') { allProducts = items; renderProductsTable(items); }
+                else if (type === 'invoices') { allInvoices = items; renderInvoicesTable(items); }
+                updatePaginationInfo(type);
+                updateDataTabLabels();
+            } catch (error) {
+                console.error(`Error loading ${type}:`, error);
+            }
         }
 
         async function fetchDataTables() {
-            try {
-                // Fetch customers
-                const customersRes = await fetch('/api/data/customers');
-                const customersData = await customersRes.json();
-                allCustomers = customersData.customers;
-
-                // Fetch products
-                const productsRes = await fetch('/api/data/products');
-                const productsData = await productsRes.json();
-                allProducts = productsData.products;
-
-                // Fetch invoices
-                const invoicesRes = await fetch('/api/data/invoices');
-                const invoicesData = await invoicesRes.json();
-                allInvoices = invoicesData.invoices;
-
-                // Keep tab labels in sync so empty invoices don't look like a DB failure
-                updateDataTabLabels();
-
-                // Populate company filters
-                populateCompanyFilters();
-
-                // Apply filters (which includes sorting and pagination)
-                const resetPages = !dataTablesInitialized;
-                applyFilters('customers', resetPages);
-                applyFilters('products', resetPages);
-                applyFilters('invoices', resetPages);
-                dataTablesInitialized = true;
-            } catch (error) {
-                console.error('Error fetching data tables:', error);
-            }
+            // Refresh all three tab counts + current pages from the server.
+            await Promise.all([loadTab('invoices'), loadTab('customers'), loadTab('products')]);
+            dataTablesInitialized = true;
         }
 
         function renderCustomersTable(customers) {
@@ -3166,97 +2888,37 @@
             return (value || '').toString().trim();
         }
 
-        // Advanced filtering with sync status, company, and search
+        // Filters/search now drive a SERVER fetch (page reset to 1). Debounced so
+        // typing in the search box doesn't fire a query per keystroke.
+        const _filterDebounce = {};
         function applyFilters(type, resetPage = true) {
-            const searchValue = document.getElementById(`${type}-search`).value.toLowerCase();
-            const syncFilter = document.getElementById(`${type}-sync-filter`).value;
-            const companyFilter = normalizeCompany(document.getElementById(`${type}-company-filter`).value);
-
-            let sourceData = [];
-            if (type === 'customers') sourceData = allCustomers;
-            else if (type === 'products') sourceData = allProducts;
-            else if (type === 'invoices') sourceData = allInvoices;
-
-            let filteredData = sourceData.filter(item => {
-                // Sync status filter
-                if (syncFilter === 'synced' && !item.is_synced) return false;
-                if (syncFilter === 'pending' && item.is_synced) return false;
-
-                // Company filter
-                const itemCompany = normalizeCompany(item.tally_company);
-                if (companyFilter !== 'all' && itemCompany !== companyFilter) return false;
-
-                // Search filter
-                if (searchValue) {
-                    if (type === 'customers') {
-                        if (!item.name.toLowerCase().includes(searchValue) &&
-                            !item.gstin.toLowerCase().includes(searchValue) &&
-                            !item.phone.toLowerCase().includes(searchValue) &&
-                            !item.city.toLowerCase().includes(searchValue)) return false;
-                    } else if (type === 'products') {
-                        if (!item.name.toLowerCase().includes(searchValue) &&
-                            !item.hsn_code.toLowerCase().includes(searchValue) &&
-                            !item.description.toLowerCase().includes(searchValue)) return false;
-                    } else if (type === 'invoices') {
-                        if (!item.voucher_no.toLowerCase().includes(searchValue) &&
-                            !item.customer_name.toLowerCase().includes(searchValue) &&
-                            !item.dc_no.toLowerCase().includes(searchValue)) return false;
-                    }
-                }
-
-                return true;
-            });
-
-            // Apply sorting
-            filteredData = applySorting(type, filteredData);
-
-            // Update pagination
-            const totalPages = Math.max(1, Math.ceil(filteredData.length / pagination[type].pageSize));
-            if (resetPage) {
-                pagination[type].page = 1; // Reset to page 1
-            } else if (pagination[type].page > totalPages) {
-                pagination[type].page = totalPages;
-            } else if (pagination[type].page < 1) {
-                pagination[type].page = 1;
-            }
-            pagination[type].total = filteredData.length;
-
-            // Apply pagination and render
-            const paginatedData = applyPagination(type, filteredData);
-
-            if (type === 'customers') renderCustomersTable(paginatedData);
-            else if (type === 'products') renderProductsTable(paginatedData);
-            else if (type === 'invoices') renderInvoicesTable(paginatedData);
-
-            updatePaginationInfo(type);
+            if (resetPage) pagination[type].page = 1;
+            clearTimeout(_filterDebounce[type]);
+            _filterDebounce[type] = setTimeout(() => loadTab(type), 250);
         }
 
-        // Sorting function
+        // Column sorting sorts the CURRENTLY LOADED page client-side (server returns
+        // newest-first by default). Lightweight and avoids an extra round-trip.
         function sortTable(type, column) {
             const currentSort = sorting[type];
-
-            // Toggle direction if same column, otherwise default to asc
             if (currentSort.column === column) {
                 currentSort.direction = currentSort.direction === 'asc' ? 'desc' : 'asc';
             } else {
                 currentSort.column = column;
                 currentSort.direction = 'asc';
             }
-
-            // Update sort indicators in header
             const table = document.getElementById(`${type}-table`);
-            table.querySelectorAll('.sort-indicator').forEach(indicator => {
-                indicator.textContent = '';
-            });
-
-            const sortedHeader = table.querySelector(`th[onclick*="${column}"]`);
-            if (sortedHeader) {
-                const indicator = sortedHeader.querySelector('.sort-indicator');
-                indicator.textContent = currentSort.direction === 'asc' ? '^' : 'v';
+            table.querySelectorAll('.sort-indicator').forEach(ind => { ind.textContent = ''; });
+            const hdr = table.querySelector(`th[onclick*="${column}"]`);
+            if (hdr) {
+                const ind = hdr.querySelector('.sort-indicator');
+                if (ind) ind.textContent = currentSort.direction === 'asc' ? '^' : 'v';
             }
-
-            // Re-apply filters (which includes sorting)
-            applyFilters(type);
+            const arr = type === 'customers' ? allCustomers : type === 'products' ? allProducts : allInvoices;
+            const sorted = applySorting(type, arr || []);
+            if (type === 'customers') renderCustomersTable(sorted);
+            else if (type === 'products') renderProductsTable(sorted);
+            else renderInvoicesTable(sorted);
         }
 
         function applySorting(type, data) {
@@ -3282,23 +2944,18 @@
             });
         }
 
-        // Pagination functions
+        // Pagination functions (server-driven)
         function changePageSize(type, size) {
-            pagination[type].pageSize = parseInt(size);
-            pagination[type].page = 1; // Reset to page 1
-            applyFilters(type);
+            pagination[type].pageSize = parseInt(size) || 50;
+            pagination[type].page = 1;
+            loadTab(type);
         }
 
         function changePage(type, direction) {
-            pagination[type].page += direction;
-            applyFilters(type, false);
-        }
-
-        function applyPagination(type, data) {
             const p = pagination[type];
-            const start = (p.page - 1) * p.pageSize;
-            const end = start + p.pageSize;
-            return data.slice(start, end);
+            const totalPages = Math.max(1, Math.ceil(p.total / p.pageSize));
+            p.page = Math.min(totalPages, Math.max(1, p.page + direction));
+            loadTab(type);
         }
 
         function updatePaginationInfo(type) {
@@ -3351,16 +3008,8 @@
             });
         }
 
-        // Activity log management
-        async function fetchActivity() {
-            try {
-                const response = await fetch('/api/activity');
-                const data = await response.json();
-                renderActivity(data.activities);
-            } catch (error) {
-                console.error('Error fetching activity:', error);
-            }
-        }
+        // Activity log management (Recent Activity section removed — no-op)
+        async function fetchActivity() { /* no-op */ }
 
         function renderActivity(activities) {
             const container = document.getElementById('activityContainer');
@@ -4551,23 +4200,15 @@
             }
         }
 
-        // Initial load and auto-refresh
-        fetchStatus();
-        fetchLogs('main');
-        fetchDataTables();
-        fetchActivity();
-        fetchErrors();
-        fetchProgress();
-        fetchAutomationStatus();
+        // Initial load and auto-refresh (lean: only the sections we kept).
+        fetchStatus();          // connection status + count cards
+        fetchDataTables();      // Data Records tables (paginated)
+        fetchAutomationStatus();// Automation Controls
 
-        // Refresh every 5 seconds
-        setInterval(fetchStatus, 5000);
-        setInterval(() => fetchLogs(currentLogType), 5000);
-        setInterval(fetchDataTables, 10000); // Refresh data tables every 10 seconds
-        setInterval(fetchActivity, 5000); // Refresh activity every 5 seconds
-        setInterval(fetchErrors, 5000); // Refresh errors every 5 seconds
-        setInterval(fetchProgress, 2000); // Refresh progress every 2 seconds
-        setInterval(fetchAutomationStatus, 2000); // Refresh automation status every 2 seconds
+        // Periodic refresh — intervals widened to reduce load on low-end client PCs.
+        setInterval(fetchStatus, 10000);           // counts + connection every 10s
+        setInterval(fetchDataTables, 30000);       // data tables every 30s
+        setInterval(fetchAutomationStatus, 5000);  // automation status every 5s
     </script>
 </body>
 

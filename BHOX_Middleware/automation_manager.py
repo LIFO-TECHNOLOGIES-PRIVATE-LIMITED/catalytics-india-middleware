@@ -286,6 +286,13 @@ class AutomationManager:
 
         # Run once immediately on first start, then daily (with retry on failure)
         retry_minutes = getattr(config, 'MASTER_SYNC_FAILURE_RETRY_MINUTES', 30)
+        # Grace delay before the FIRST (startup) master run, so the dashboard web
+        # server comes up and is usable BEFORE the heavy full fetch+sync begins.
+        # Default 120s; set 0 to disable.
+        try:
+            startup_delay = max(0, int(getattr(config, 'MASTER_SYNC_STARTUP_DELAY_SECONDS', 120) or 0))
+        except Exception:
+            startup_delay = 120
         first_run = True
         last_run_success = True
 
@@ -293,15 +300,43 @@ class AutomationManager:
             try:
                 now = datetime.now()
 
+                # On startup, only run immediately if a master sync has NOT already
+                # completed today. Keeps it to once per calendar day even when the
+                # EXE is restarted several times (daily login / pod restart).
+                run_now = first_run
                 if first_run:
-                    # Run immediately on startup
                     first_run = False
-                    logger.info(f"[DAILY MASTER] First run — starting immediately")
+                    _last_iso = (self.state.get('last_runs') or {}).get(task)
+                    if _last_iso:
+                        try:
+                            if datetime.fromisoformat(_last_iso).date() == now.date():
+                                run_now = False
+                                logger.info(
+                                    f"[DAILY MASTER] Already ran today ({_last_iso}) — "
+                                    f"skipping startup run, waiting for next "
+                                    f"{sync_hour:02d}:{sync_minute:02d}"
+                                )
+                        except Exception:
+                            pass
+
+                if run_now:
+                    # Run immediately on startup (after a grace delay so the
+                    # dashboard web server comes up first).
+                    if startup_delay:
+                        logger.info(
+                            f"[DAILY MASTER] Startup run deferred {startup_delay}s so the "
+                            f"dashboard comes up first"
+                        )
+                        if self.stop_flags[task].wait(timeout=startup_delay):
+                            return
+                    logger.info(f"[DAILY MASTER] Starting run now")
                 else:
                     if last_run_success:
-                        next_run = now.replace(hour=sync_hour, minute=sync_minute, second=0, microsecond=0)
-                        if next_run <= now:
-                            next_run += timedelta(days=1)
+                        # A successful run means master sync already happened today, so the
+                        # next daily run is TOMORROW at sync time — never a second run the
+                        # same day (a startup run at 09:00 must NOT also fire at 10:00).
+                        next_run = (now + timedelta(days=1)).replace(
+                            hour=sync_hour, minute=sync_minute, second=0, microsecond=0)
                         wait_seconds = (next_run - now).total_seconds()
                         wait_desc = f"{int(wait_seconds // 3600)}h {int((wait_seconds % 3600) // 60)}m"
                         logger.info(
@@ -329,13 +364,25 @@ class AutomationManager:
                     if self.stop_flags[task].is_set():
                         return
 
-                # Acquire locks
+                # Acquire per-task lock (non-blocking skip if already running).
+                # A skip must NOT push the run to tomorrow — force the short retry path
+                # so the master sync still happens today (guarantees daily-once).
                 if not self._running_tasks[task].acquire(blocking=False):
-                    logger.info(f"[SKIP] {task} still running, skipping")
+                    logger.info(f"[SKIP] {task} still running — retry in {retry_minutes}m")
+                    last_run_success = False
                     continue
 
                 try:
-                    if not self._try_acquire_global('daily_master'):
+                    # WAIT for the global lock instead of skipping. The invoice loop runs
+                    # frequently and holds the lock only during its short cycle, so a
+                    # non-blocking acquire at sync time would almost always lose and keep
+                    # deferring the daily master. Blocking (up to 5 min) lets the master
+                    # grab the lock the moment the current invoice cycle finishes —
+                    # guaranteeing the daily fetch+sync actually runs.
+                    if not self._global_op_lock.acquire(timeout=300):
+                        logger.warning("[DAILY MASTER] Could not acquire op lock within 5m "
+                                       "(automation busy) — retry in %dm", retry_minutes)
+                        last_run_success = False
                         continue
 
                     self._log_to_dashboard("=== DAILY MASTER SYNC STARTED ===")

@@ -147,7 +147,8 @@ class Config:
     DEFAULT_FILLING_STATION_ID = os.getenv('DEFAULT_FILLING_STATION_ID', '1')
 
     # Catalytics Backend API
-    CATALYTICS_API_BASE = os.getenv('CATALYTICS_API_BASE', 'http://localhost:8000')
+    # Prefer CO-canonical name CATALYTICS_API_BASE_URL, fall back to BHOX's CATALYTICS_API_BASE.
+    CATALYTICS_API_BASE = os.getenv('CATALYTICS_API_BASE_URL', os.getenv('CATALYTICS_API_BASE', 'http://localhost:8000'))
     CATALYTICS_API_KEY = os.getenv('CATALYTICS_API_KEY', '')
 
     # Tally Configuration
@@ -165,16 +166,18 @@ class Config:
     TALLY_COMPANY_ACTIVE = os.getenv('TALLY_COMPANY_ACTIVE', 'COMPANY_1').split(',')
 
     # Sync Configuration
-    SYNC_INTERVAL_SECONDS = int(os.getenv('SYNC_INTERVAL_SECONDS', '30'))
+    # Prefer CO-canonical name FETCH_SYNC_INTERVAL_SECONDS, fall back to BHOX's SYNC_INTERVAL_SECONDS.
+    SYNC_INTERVAL_SECONDS = int(os.getenv('FETCH_SYNC_INTERVAL_SECONDS', os.getenv('SYNC_INTERVAL_SECONDS', '30')))
     FETCH_CUSTOMERS_INTERVAL_MINUTES = int(os.getenv('FETCH_CUSTOMERS_INTERVAL_MINUTES', '10'))
     FETCH_PRODUCTS_INTERVAL_MINUTES = int(os.getenv('FETCH_PRODUCTS_INTERVAL_MINUTES', '10'))
     # New automation intervals
     FETCH_MASTER_INTERVAL_MINUTES = int(os.getenv('FETCH_MASTER_INTERVAL_MINUTES', os.getenv('FETCH_CUSTOMERS_INTERVAL_MINUTES', '10')))
     FETCH_INVOICES_INTERVAL_MINUTES = int(os.getenv('FETCH_INVOICES_INTERVAL_MINUTES', '10'))
-    SYNC_INVOICES_INTERVAL_SECONDS = int(os.getenv('SYNC_INVOICES_INTERVAL_SECONDS', os.getenv('SYNC_INTERVAL_SECONDS', '30')))
+    SYNC_INVOICES_INTERVAL_SECONDS = int(os.getenv('SYNC_INVOICES_INTERVAL_SECONDS', os.getenv('FETCH_SYNC_INTERVAL_SECONDS', os.getenv('SYNC_INTERVAL_SECONDS', '30'))))
     SYNC_MASTER_INTERVAL_MINUTES = int(os.getenv('SYNC_MASTER_INTERVAL_MINUTES', '5'))
     # SYNC_BATCH_SIZE removed — all unsynced records are synced in one pass
-    CUSTOMER_SYNC_WORKERS = int(os.getenv('CUSTOMER_SYNC_WORKERS', '10'))  # concurrent threads for customer sync
+    # Prefer CO-canonical name SYNC_WORKERS, fall back to BHOX's CUSTOMER_SYNC_WORKERS.
+    CUSTOMER_SYNC_WORKERS = int(os.getenv('SYNC_WORKERS', os.getenv('CUSTOMER_SYNC_WORKERS', '10')))  # concurrent threads for customer sync
 
 
     # Invoice Fetch Configuration
@@ -193,7 +196,7 @@ class Config:
         
         # Refresh sensitive API and DB settings
         cls.CATALYTICS_API_KEY = os.getenv('CATALYTICS_API_KEY', cls.CATALYTICS_API_KEY)
-        cls.CATALYTICS_API_BASE = os.getenv('CATALYTICS_API_BASE', cls.CATALYTICS_API_BASE)
+        cls.CATALYTICS_API_BASE = os.getenv('CATALYTICS_API_BASE_URL', os.getenv('CATALYTICS_API_BASE', cls.CATALYTICS_API_BASE))
         cls.POSTGRES_DB = os.getenv('POSTGRES_DB', cls.POSTGRES_DB)
         cls.ENTITY_ID = int(os.getenv('ENTITY_ID', str(cls.ENTITY_ID)))
         cls.ENTITY_NAME = os.getenv('ENTITY_NAME', cls.ENTITY_NAME)
@@ -202,21 +205,21 @@ class Config:
         cls.TALLY_DB_PATH = tally_path
 
         cls.INVOICE_FETCH_START_DATE = os.getenv('INVOICE_FETCH_START_DATE', '')
-        cls.SYNC_INTERVAL_SECONDS = int(os.getenv('SYNC_INTERVAL_SECONDS', '30'))
+        cls.SYNC_INTERVAL_SECONDS = int(os.getenv('FETCH_SYNC_INTERVAL_SECONDS', os.getenv('SYNC_INTERVAL_SECONDS', '30')))
         cls.FETCH_CUSTOMERS_INTERVAL_MINUTES = int(os.getenv('FETCH_CUSTOMERS_INTERVAL_MINUTES', '10'))
         cls.FETCH_PRODUCTS_INTERVAL_MINUTES = int(os.getenv('FETCH_PRODUCTS_INTERVAL_MINUTES', '10'))
         cls.FETCH_MASTER_INTERVAL_MINUTES = int(os.getenv('FETCH_MASTER_INTERVAL_MINUTES', os.getenv('FETCH_CUSTOMERS_INTERVAL_MINUTES', '10')))
         cls.FETCH_INVOICES_INTERVAL_MINUTES = int(os.getenv('FETCH_INVOICES_INTERVAL_MINUTES', '10'))
-        cls.SYNC_INVOICES_INTERVAL_SECONDS = int(os.getenv('SYNC_INVOICES_INTERVAL_SECONDS', os.getenv('SYNC_INTERVAL_SECONDS', '30')))
+        cls.SYNC_INVOICES_INTERVAL_SECONDS = int(os.getenv('SYNC_INVOICES_INTERVAL_SECONDS', os.getenv('FETCH_SYNC_INTERVAL_SECONDS', os.getenv('SYNC_INTERVAL_SECONDS', '30'))))
         cls.SYNC_MASTER_INTERVAL_MINUTES = int(os.getenv('SYNC_MASTER_INTERVAL_MINUTES', '5'))
         # SYNC_BATCH_SIZE removed — all unsynced records are synced in one pass
-        cls.CUSTOMER_SYNC_WORKERS = int(os.getenv('CUSTOMER_SYNC_WORKERS', '10'))
+        cls.CUSTOMER_SYNC_WORKERS = int(os.getenv('SYNC_WORKERS', os.getenv('CUSTOMER_SYNC_WORKERS', '10')))
         cls.DEFAULT_ADMIN_USER_ID = int(os.getenv('DEFAULT_ADMIN_USER_ID', '55'))
         cls.DEFAULT_FILLING_STATION = os.getenv('DEFAULT_FILLING_STATION', 'Main Warehouse')
         cls.DEFAULT_FILLING_STATION_ID = os.getenv('DEFAULT_FILLING_STATION_ID', '1')
         cls.MASTER_SYNC_TIME = os.getenv('MASTER_SYNC_TIME', cls.MASTER_SYNC_TIME)
         cls.MASTER_SYNC_FAILURE_RETRY_MINUTES = int(os.getenv('MASTER_SYNC_FAILURE_RETRY_MINUTES', str(cls.MASTER_SYNC_FAILURE_RETRY_MINUTES)))
-        cls.INVOICE_FETCH_SYNC_LOOP_SECONDS = int(os.getenv('INVOICE_FETCH_SYNC_LOOP_SECONDS', '20'))
+        cls.INVOICE_FETCH_SYNC_LOOP_SECONDS = int(os.getenv('FETCH_SYNC_INTERVAL_SECONDS', os.getenv('INVOICE_FETCH_SYNC_LOOP_SECONDS', '20')))
         cls.AUTOMATION_RESTART_SLEEP_SECONDS = int(os.getenv('AUTOMATION_RESTART_SLEEP_SECONDS', '2'))
         cls.INVOICE_BATCH_SLEEP_SECONDS = int(os.getenv('INVOICE_BATCH_SLEEP_SECONDS', '2'))
         cls.LOOP_ERROR_RECOVERY_SECONDS = int(os.getenv('LOOP_ERROR_RECOVERY_SECONDS', '10'))
@@ -258,7 +261,7 @@ class Config:
 
     # ── Loop / sleep timings ─────────────────────────────────────────────────
     # How often the combined invoice fetch+sync loop runs (seconds)
-    INVOICE_FETCH_SYNC_LOOP_SECONDS = int(os.getenv('INVOICE_FETCH_SYNC_LOOP_SECONDS', '20'))
+    INVOICE_FETCH_SYNC_LOOP_SECONDS = int(os.getenv('FETCH_SYNC_INTERVAL_SECONDS', os.getenv('INVOICE_FETCH_SYNC_LOOP_SECONDS', '20')))
     # Cooldown after automation restart (seconds)
     AUTOMATION_RESTART_SLEEP_SECONDS = int(os.getenv('AUTOMATION_RESTART_SLEEP_SECONDS', '2'))
     # Wait between Tally batch requests in invoice fetch (seconds)

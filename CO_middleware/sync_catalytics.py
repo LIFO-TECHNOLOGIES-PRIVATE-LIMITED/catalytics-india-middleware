@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 import logging
+import logging.handlers
 import re
 import time
 import traceback
@@ -20,7 +21,7 @@ import requests
 import config as cfg
 from config import BASE_DIR
 import db
-from logging_utils import setup_logging
+from logging_utils import setup_logging, DatedDailyFileHandler
 
 DEFAULT_ENV_PATH = cfg.resolve_env_path(os.path.dirname(__file__))
 
@@ -34,7 +35,7 @@ def _attach_dc_sync_file_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'dc_sync_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'dc_sync_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
@@ -48,7 +49,7 @@ def _attach_dc_sync_error_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'dc_sync_error_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'dc_sync_error_file'
     fh.setLevel(logging.ERROR)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))

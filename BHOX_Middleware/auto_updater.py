@@ -54,12 +54,16 @@ def _setup_log_file(exe_dir: Path):
         return
     log_path = log_dir / 'auto_updater.log'
     for h in logger.handlers:
-        if getattr(h, 'baseFilename', None) == str(log_path):
+        if getattr(h, 'name', '') == 'auto_updater_file':
             return
     try:
-        fh = logging.handlers.RotatingFileHandler(
-            log_path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8'
-        )
+        try:
+            from logging_utils import DatedDailyFileHandler
+            fh = DatedDailyFileHandler(log_path, encoding='utf-8')
+        except Exception:
+            fh = logging.handlers.RotatingFileHandler(
+                log_path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8'
+            )
         fh.setLevel(logging.DEBUG)
         fh.setFormatter(logging.Formatter('[%(asctime)s] %(levelname)-8s %(message)s'))
         fh.name = 'auto_updater_file'

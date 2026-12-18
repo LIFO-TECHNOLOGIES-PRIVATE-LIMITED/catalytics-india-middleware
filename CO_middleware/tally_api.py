@@ -16,6 +16,12 @@ def get_ledgers(company_name: str, url: Optional[str] = None) -> List[Dict[str, 
     return client.get_ledgers(company_name, url)
 
 
+def get_ledgers_lite(company_name: str, url: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Lightweight ledger list (Name/AlterID/MasterID/GUID/Parent) for incremental fetch."""
+    client = _load_client()
+    return client.get_ledgers_lite(company_name, url)
+
+
 def get_sundry_debtors(company_name: str, url: Optional[str] = None) -> List[Dict[str, Any]]:
     """Get only Sundry Debtor ledgers (customers) - more efficient than get_ledgers"""
     client = _load_client()

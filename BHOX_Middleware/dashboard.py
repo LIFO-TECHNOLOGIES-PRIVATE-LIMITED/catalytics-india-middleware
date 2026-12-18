@@ -36,6 +36,50 @@ logger = logging.getLogger(__name__)
 # Initialize database connection
 db = Database(config.SQLITE_DB_PATH)
 
+
+def _db_conn(path):
+    """Open a SQLite connection that WAITS for locks instead of failing instantly.
+
+    The dashboard reads/writes the same SQLite files that the automation loop (and
+    manual fetch/sync) write to. A plain sqlite3.connect(path) has a 0-second busy
+    timeout, so it raises "database is locked" the moment another writer holds the
+    lock. Setting WAL + a long busy_timeout makes it wait briefly instead — which
+    removes those lock errors on a busy single-file DB.
+    """
+    conn = sqlite3.connect(path, timeout=120.0)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 120000")  # wait up to 120s for a lock
+    except Exception:
+        pass
+    return conn
+
+
+def _page_params():
+    """Parse page/page_size/search/status filters for the data endpoints.
+    Server-side pagination keeps the dashboard light on low-end client PCs — it
+    never loads all rows, only the requested page."""
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+    except Exception:
+        page = 1
+    try:
+        page_size = min(200, max(1, int(request.args.get('page_size', 50))))
+    except Exception:
+        page_size = 50
+    search = (request.args.get('search', '') or '').strip()
+    status = (request.args.get('status', 'all') or 'all').strip().lower()  # all|synced|pending
+    return page, page_size, (page - 1) * page_size, search, status
+
+
+def _status_clause(status):
+    if status == 'synced':
+        return ' AND is_synced = 1'
+    if status == 'pending':
+        return ' AND COALESCE(is_synced, 0) = 0'
+    return ''
+
 # Activity and error tracking
 activity_log = deque(maxlen=50)  # Keep last 50 activities
 error_log = deque(maxlen=10)  # Keep last 10 errors
@@ -104,26 +148,130 @@ def check_catalytics_connection():
     except:
         return False
 
-def get_recent_file_logs(log_file, lines=20):
-    """Get recent lines from a log file"""
+RUNTIME_LOG_FILES = (
+    'app.log',
+    'dashboard_operations.log',
+    'customer_fetch.log',
+    'product_fetch.log',
+    'invoice_fetch.log',
+    'invoice_fetch_errors.log',
+    'customer_sync.log',
+    'product_sync.log',
+    'invoice_sync.log',
+    'customer_sync_errors.log',
+    'auto_updater.log',
+)
+
+
+def ensure_runtime_support_files() -> None:
+    """Create log files/directories used by the EXE on first launch."""
+    log_dir = BASE_DIR / 'logs'
     try:
-        log_path = Path(BASE_DIR) / 'logs' / log_file
+        log_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+
+    # Pre-create only TODAY's DATED log files (app-YYYY-MM-DD.log, …), not the
+    # undated base names. Touching the undated names left a pile of empty 0 KB
+    # files the handlers never write to (they write dated files). Dated files are
+    # the single source going forward.
+    from logging_utils import dated_log_path
+
+    configured_log = os.getenv('LOG_FILE', 'logs/app.log') or 'logs/app.log'
+    configured_path = Path(configured_log)
+    if not configured_path.is_absolute():
+        configured_path = BASE_DIR / configured_log
+
+    base_paths = {configured_path}
+    base_paths.update(log_dir / name for name in RUNTIME_LOG_FILES)
+
+    for base_path in base_paths:
+        try:
+            dated = Path(dated_log_path(str(base_path)))
+            dated.parent.mkdir(parents=True, exist_ok=True)
+            dated.touch(exist_ok=True)
+        except Exception:
+            pass
+
+    # Retention: delete dated log files older than LOG_RETENTION_DAYS (default 15).
+    # Runs at startup so it works even when the EXE was off at a midnight boundary.
+    try:
+        from logging_utils import cleanup_old_dated_logs
+        cleanup_old_dated_logs(log_dir)
+    except Exception:
+        pass
+
+    # Backstop: trim any leftover UNDATED oversized log files from an older build.
+    _trim_oversized_logs(log_dir, cap_bytes=5 * 1024 * 1024, keep_bytes=2 * 1024 * 1024)
+
+
+def _trim_oversized_logs(log_dir, cap_bytes=5 * 1024 * 1024, keep_bytes=2 * 1024 * 1024) -> None:
+    """Truncate every *.log in log_dir larger than cap_bytes down to its last keep_bytes."""
+    try:
+        import os as _os
+        for entry in Path(log_dir).glob('*.log'):
+            try:
+                size = entry.stat().st_size
+                if size <= cap_bytes:
+                    continue
+                with open(entry, 'rb') as f:
+                    f.seek(-keep_bytes, _os.SEEK_END)
+                    f.readline()  # drop partial line
+                    tail = f.read()
+                with open(entry, 'wb') as f:
+                    f.write(b'[log trimmed on startup - older entries removed]\n')
+                    f.write(tail)
+                logger.info("Trimmed oversized log %s (%.0f MB -> %.0f MB)",
+                            entry.name, size / 1048576, len(tail) / 1048576)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _read_tail(log_path, max_bytes=524288):
+    """Read only the last `max_bytes` of a (possibly multi-GB) log file and return
+    its lines. NEVER read the whole file — reading it fully would spike RAM + disk
+    on every call. 512 KB tail covers hundreds of lines."""
+    import os as _os
+    try:
+        size = _os.path.getsize(log_path)
+        with open(log_path, 'rb') as f:
+            if size > max_bytes:
+                f.seek(-max_bytes, _os.SEEK_END)
+                f.readline()  # drop partial first line
+            data = f.read()
+        return data.decode('utf-8', errors='ignore').splitlines()
+    except Exception:
+        return []
+
+
+def _today_log_path(log_file):
+    """Resolve a base log name (e.g. 'customer_fetch.log') to TODAY's dated file
+    ('customer_fetch-YYYY-MM-DD.log'). The dashboard only shows the current day."""
+    from logging_utils import dated_log_path
+    return Path(dated_log_path(str(Path(BASE_DIR) / 'logs' / log_file)))
+
+
+def get_recent_file_logs(log_file, lines=20):
+    """Get recent lines from TODAY's dated log file (tail-only)."""
+    try:
+        log_path = _today_log_path(log_file)
         if not log_path.exists():
             return []
-        with open(log_path, 'r', encoding='utf-8', errors='ignore') as f:
-            all_lines = f.readlines()
-            return [line.strip() for line in all_lines[-lines:]]
+        return [ln.strip() for ln in _read_tail(log_path)[-lines:]]
     except Exception:
         return []
 
 
 def get_log_excerpt_by_keyword(log_file, keyword, lines=80):
-    """Return up to `lines` log lines containing keyword; fallback to tail if none."""
+    """Return up to `lines` log lines (from TODAY's dated file) containing keyword;
+    fallback to tail if none. Scans only the TAIL of the file."""
     try:
-        log_path = Path(BASE_DIR) / 'logs' / log_file
+        log_path = _today_log_path(log_file)
         if not log_path.exists():
             return []
-        data = log_path.read_text(encoding='utf-8', errors='ignore').splitlines()
+        data = _read_tail(log_path)
         keyword_lower = (keyword or '').lower()
         matched = [ln for ln in data if keyword_lower in ln.lower()] if keyword_lower else []
         source = matched if matched else data
@@ -290,140 +438,159 @@ def api_duplicates():
 
 @app.route('/api/data/customers')
 def api_data_customers():
-    """Get all customers with sync status"""
-    conn = sqlite3.connect(config.SQLITE_DB_PATH)
-    cursor = conn.cursor()
+    """Get customers (server-side paginated + searchable)."""
+    try:
+        page, page_size, offset, search, status = _page_params()
+        conn = _db_conn(config.SQLITE_DB_PATH)
+        cursor = conn.cursor()
 
-    cursor.execute('''
-        SELECT id, name, tally_company, gstin, phone, email, city, state,
-               is_synced, catalytics_id, first_fetched_at, last_sync_at,
-               sync_attempts, last_sync_error
-        FROM customers
-        ORDER BY first_fetched_at DESC
-    ''')
+        where = 'WHERE 1=1' + _status_clause(status)
+        params = []
+        if search:
+            where += ' AND (name LIKE ? OR gstin LIKE ? OR phone LIKE ? OR city LIKE ?)'
+            like = f'%{search}%'
+            params += [like, like, like, like]
 
-    customers = []
-    for row in cursor.fetchall():
-        customers.append({
-            'id': row[0],
-            'name': row[1],
-            'tally_company': row[2],
-            'gstin': row[3] or '-',
-            'phone': row[4] or '-',
-            'email': row[5] or '-',
-            'city': row[6] or '-',
-            'state': row[7] or '-',
-            'is_synced': bool(row[8]),
-            'catalytics_id': row[9],
-            'first_fetched_at': row[10],
-            'last_sync_at': row[11],
-            'sync_attempts': row[12],
-            'last_sync_error': row[13]
-        })
+        total = cursor.execute(f'SELECT COUNT(*) FROM customers {where}', params).fetchone()[0]
+        rows = cursor.execute(f'''
+            SELECT id, name, tally_company, gstin, phone, email, city, state,
+                   is_synced, catalytics_id, first_fetched_at, last_sync_at,
+                   sync_attempts, last_sync_error
+            FROM customers {where}
+            ORDER BY first_fetched_at DESC
+            LIMIT ? OFFSET ?
+        ''', params + [page_size, offset]).fetchall()
 
-    conn.close()
-    return jsonify({'customers': customers, 'total': len(customers)})
+        customers = [{
+            'id': row[0], 'name': row[1], 'tally_company': row[2], 'gstin': row[3] or '-',
+            'phone': row[4] or '-', 'email': row[5] or '-', 'city': row[6] or '-', 'state': row[7] or '-',
+            'is_synced': bool(row[8]), 'catalytics_id': row[9], 'first_fetched_at': row[10],
+            'last_sync_at': row[11], 'sync_attempts': row[12] or 0, 'last_sync_error': row[13],
+        } for row in rows]
+
+        conn.close()
+        return jsonify({'customers': customers, 'total': total, 'page': page, 'page_size': page_size})
+    except Exception as e:
+        logger.exception("Failed to fetch customers data")
+        return jsonify({'customers': [], 'total': 0, 'error': str(e)}), 500
 
 @app.route('/api/data/products')
 def api_data_products():
-    """Get all products with sync status"""
-    conn = sqlite3.connect(config.SQLITE_DB_PATH)
-    cursor = conn.cursor()
+    """Get products (server-side paginated + searchable)."""
+    try:
+        page, page_size, offset, search, status = _page_params()
+        conn = _db_conn(config.SQLITE_DB_PATH)
+        cursor = conn.cursor()
 
-    cursor.execute('''
-        SELECT id, name, tally_company, hsn_code, unit, rate, description,
-               is_synced, catalytics_id, first_fetched_at, last_sync_at,
-               sync_attempts, last_sync_error
-        FROM products
-        ORDER BY first_fetched_at DESC
-    ''')
+        where = 'WHERE 1=1' + _status_clause(status)
+        params = []
+        if search:
+            where += ' AND (name LIKE ? OR hsn_code LIKE ? OR description LIKE ?)'
+            like = f'%{search}%'
+            params += [like, like, like]
 
-    products = []
-    for row in cursor.fetchall():
-        products.append({
-            'id': row[0],
-            'name': row[1],
-            'tally_company': row[2],
-            'hsn_code': row[3] or '-',
-            'unit': row[4] or '-',
-            'rate': row[5] or 0,
-            'description': row[6] or '-',
-            'is_synced': bool(row[7]),
-            'catalytics_id': row[8],
-            'first_fetched_at': row[9],
-            'last_sync_at': row[10],
-            'sync_attempts': row[11],
-            'last_sync_error': row[12]
-        })
+        total = cursor.execute(f'SELECT COUNT(*) FROM products {where}', params).fetchone()[0]
+        rows = cursor.execute(f'''
+            SELECT id, name, tally_company, hsn_code, unit, rate, description,
+                   is_synced, catalytics_id, first_fetched_at, last_sync_at,
+                   sync_attempts, last_sync_error
+            FROM products {where}
+            ORDER BY first_fetched_at DESC
+            LIMIT ? OFFSET ?
+        ''', params + [page_size, offset]).fetchall()
 
-    conn.close()
-    return jsonify({'products': products, 'total': len(products)})
+        products = [{
+            'id': row[0], 'name': row[1], 'tally_company': row[2], 'hsn_code': row[3] or '-',
+            'unit': row[4] or '-', 'rate': float(row[5] or 0), 'description': row[6] or '-',
+            'is_synced': bool(row[7]), 'catalytics_id': row[8], 'first_fetched_at': row[9],
+            'last_sync_at': row[10], 'sync_attempts': row[11] or 0, 'last_sync_error': row[12],
+        } for row in rows]
+
+        conn.close()
+        return jsonify({'products': products, 'total': total, 'page': page, 'page_size': page_size})
+    except Exception as e:
+        logger.exception("Failed to fetch products data")
+        return jsonify({'products': [], 'total': 0, 'error': str(e)}), 500
 
 @app.route('/api/data/invoices')
 def api_data_invoices():
-    """Get all invoices/DCs with sync status"""
-    conn = sqlite3.connect(config.SQLITE_DB_PATH)
-    cursor = conn.cursor()
+    """Get invoices/DCs (server-side paginated + searchable)."""
+    try:
+        page, page_size, offset, search, status = _page_params()
+        conn = _db_conn(config.SQLITE_DB_PATH)
+        cursor = conn.cursor()
 
-    cursor.execute('''
-        SELECT id, tally_voucher_no, tally_company, voucher_date,
-               customer_name, total_amount, dc_no,
-               is_synced, catalytics_dc_id, first_fetched_at, last_sync_at,
-               sync_attempts, last_sync_error, items_json
-        FROM invoices
-        ORDER BY first_fetched_at DESC
-    ''')
+        where = 'WHERE 1=1' + _status_clause(status)
+        params = []
+        if search:
+            where += ' AND (tally_voucher_no LIKE ? OR customer_name LIKE ? OR dc_no LIKE ?)'
+            like = f'%{search}%'
+            params += [like, like, like]
 
-    invoices = []
-    dc_ids = []
-    for row in cursor.fetchall():
-        inv = {
-            'id': row[0],
-            'voucher_no': row[1],
-            'tally_company': row[2],
-            'voucher_date': row[3],
-            'customer_name': row[4],
-            'total_amount': row[5] or 0,
-            'dc_no': row[6] or '-',
-            'is_synced': bool(row[7]),
-            'catalytics_dc_id': row[8],
-            'first_fetched_at': row[9],
-            'last_sync_at': row[10],
-            'sync_attempts': row[11],
-            'last_sync_error': row[12],
-            'items_json': row[13] or '[]',
-            'order_status': None
-        }
-        invoices.append(inv)
-        if row[8]:  # catalytics_dc_id exists
-            dc_ids.append(row[8])
-    conn.close()
+        total = cursor.execute(f'SELECT COUNT(*) FROM invoices {where}', params).fetchone()[0]
+        rows = cursor.execute(f'''
+            SELECT id, tally_voucher_no, tally_company, voucher_date,
+                   customer_name, total_amount, dc_no,
+                   is_synced, catalytics_dc_id, first_fetched_at, last_sync_at,
+                   sync_attempts, last_sync_error, items_json
+            FROM invoices {where}
+            ORDER BY first_fetched_at DESC
+            LIMIT ? OFFSET ?
+        ''', params + [page_size, offset]).fetchall()
 
-    # Fetch order_status from Catalytics PostgreSQL for synced invoices
-    if dc_ids:
-        try:
-            import psycopg2
-            pg_conn = psycopg2.connect(
-                host=config.POSTGRES_HOST,
-                port=config.POSTGRES_PORT,
-                database=config.POSTGRES_DB,
-                user=config.POSTGRES_USER,
-                password=config.POSTGRES_PASSWORD
-            )
-            pg_cursor = pg_conn.cursor()
-            pg_cursor.execute(
-                'SELECT id, order_status FROM "transaction.delivery_challan" WHERE id = ANY(%s)',
-                (dc_ids,)
-            )
-            status_map = {row[0]: row[1] for row in pg_cursor.fetchall()}
-            pg_conn.close()
-            for inv in invoices:
-                if inv['catalytics_dc_id'] and inv['catalytics_dc_id'] in status_map:
-                    inv['order_status'] = status_map[inv['catalytics_dc_id']]
-        except Exception:
-            pass  # If PG is down, just return without order_status
+        invoices = []
+        dc_ids = []
+        for row in rows:
+            inv = {
+                'id': row[0],
+                'voucher_no': row[1],
+                'tally_company': row[2],
+                'voucher_date': row[3],
+                'customer_name': row[4],
+                'total_amount': row[5] or 0,
+                'dc_no': row[6] or '-',
+                'is_synced': bool(row[7]),
+                'catalytics_dc_id': row[8],
+                'first_fetched_at': row[9],
+                'last_sync_at': row[10],
+                'sync_attempts': row[11] or 0,
+                'last_sync_error': row[12],
+                'items_json': row[13] or '[]',
+                'order_status': None
+            }
+            invoices.append(inv)
+            if row[8]:  # catalytics_dc_id exists
+                dc_ids.append(row[8])
+        conn.close()
 
-    return jsonify({'invoices': invoices, 'total': len(invoices)})
+        # Fetch order_status from Catalytics PostgreSQL for synced invoices (BHOX-specific)
+        if dc_ids:
+            try:
+                import psycopg2
+                pg_conn = psycopg2.connect(
+                    host=config.POSTGRES_HOST,
+                    port=config.POSTGRES_PORT,
+                    database=config.POSTGRES_DB,
+                    user=config.POSTGRES_USER,
+                    password=config.POSTGRES_PASSWORD
+                )
+                pg_cursor = pg_conn.cursor()
+                pg_cursor.execute(
+                    'SELECT id, order_status FROM "transaction.delivery_challan" WHERE id = ANY(%s)',
+                    (dc_ids,)
+                )
+                status_map = {row[0]: row[1] for row in pg_cursor.fetchall()}
+                pg_conn.close()
+                for inv in invoices:
+                    if inv['catalytics_dc_id'] and inv['catalytics_dc_id'] in status_map:
+                        inv['order_status'] = status_map[inv['catalytics_dc_id']]
+            except Exception:
+                pass  # If PG is down, just return without order_status
+
+        return jsonify({'invoices': invoices, 'total': total, 'page': page, 'page_size': page_size})
+    except Exception as e:
+        logger.exception("Failed to fetch invoices data")
+        return jsonify({'invoices': [], 'total': 0, 'error': str(e)}), 500
 
 def _guarded_run(op_name, func, *args, **kwargs):
     started, state = _start_operation(op_name)
@@ -2391,11 +2558,15 @@ def api_diagnostics():
                 'error': str(e)
             }
 
-        # Test Catalytics connection
+        # Test Catalytics connection. Hit the API base (not a /api/health/ path that
+        # may not exist on the server — production returns 404 there). A reachable
+        # server is anything that RESPONDS below 500: 200 (OK) or 404 (up, no page at
+        # that path) both mean "connected" — matching check_catalytics_connection().
         try:
-            cat_response = requests.get(f"{config.CATALYTICS_API_BASE}/api/health/", timeout=5)
+            _cat_base = (config.CATALYTICS_API_BASE or '').rstrip('/')
+            cat_response = requests.get(_cat_base + '/', timeout=5)
             diagnostics['connections']['catalytics'] = {
-                'status': 'online' if cat_response.status_code == 200 else 'error',
+                'status': 'online' if cat_response.status_code < 500 else 'error',
                 'url': config.CATALYTICS_API_BASE,
                 'response_time_ms': round(cat_response.elapsed.total_seconds() * 1000)
             }
@@ -2566,6 +2737,41 @@ def maybe_start_automation():
     except Exception as exc:
         logger.error(f"Failed to auto-start automation: {exc}")
 
+
+def maybe_allow_firewall():
+    """Add Windows Firewall allow rules for THIS exe (inbound + outbound) on startup.
+
+    The client hit 'WinError 10013 — socket access forbidden' on EVERY outbound
+    connection (Tally localhost:9000 AND Catalytics api.catalytics.us:443), which is
+    a firewall blocking the process (not a server being down). The EXE is built
+    --uac-admin, so it runs elevated and netsh can add the rules here automatically
+    instead of the client having to run a .bat as admin. Idempotent (delete-then-add).
+
+    NOTE: this fixes Windows Firewall. If a THIRD-PARTY antivirus/endpoint-security is
+    blocking the exe, the user must whitelist bhox_dashboard.exe in that product too.
+    """
+    if os.name != 'nt' or not getattr(sys, 'frozen', False):
+        return
+    try:
+        import subprocess
+        exe = sys.executable
+        port = str(config.WEB_UI_PORT)
+        prefix = "BHOX Middleware Dashboard"
+        no_window = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        rules = [
+            ["name=%s Port %s" % (prefix, port), "dir=in", "action=allow", "protocol=TCP", "localport=%s" % port],
+            ["name=%s Inbound EXE" % prefix, "dir=in", "action=allow", "program=%s" % exe],
+            ["name=%s Outbound EXE" % prefix, "dir=out", "action=allow", "program=%s" % exe],
+        ]
+        for rule in rules:
+            name = rule[0]
+            subprocess.run(["netsh", "advfirewall", "firewall", "delete", "rule", name],
+                           capture_output=True, creationflags=no_window)
+            subprocess.run(["netsh", "advfirewall", "firewall", "add", "rule"] + rule + ["enable=yes"],
+                           capture_output=True, creationflags=no_window)
+        logger.info("Windows Firewall allow rules ensured for %s (port %s, inbound+outbound)", exe, port)
+    except Exception as exc:
+        logger.warning("Could not set firewall rules (run allow_firewall.bat as admin): %s", exc)
 
 
 def maybe_register_windows_startup():
@@ -2882,6 +3088,8 @@ def print_dc(voucher_no):
 if __name__ == '__main__':
     # Ensure logs directory exists (next to the exe, not in CWD)
     os.makedirs(str(BASE_DIR / 'logs'), exist_ok=True)
+    # Pre-create today's dated log files, prune old ones, trim oversized leftovers.
+    ensure_runtime_support_files()
 
     default_debug = 'false' if getattr(sys, 'frozen', False) else 'true'
     dashboard_debug = _env_flag('DASHBOARD_DEBUG', default_debug)
@@ -2898,6 +3106,7 @@ if __name__ == '__main__':
 ============================================================
     """)
 
+    maybe_allow_firewall()   # fix WinError 10013 (firewall blocking Tally/Catalytics)
     maybe_register_windows_startup()
     maybe_start_automation()
     auto_updater.start()

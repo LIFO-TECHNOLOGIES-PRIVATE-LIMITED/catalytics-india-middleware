@@ -42,6 +42,26 @@ app = Flask(__name__, template_folder=_template_folder)
 CORS(app)
 logger = logging.getLogger(__name__)
 
+
+def _db_conn(path):
+    """Open a SQLite connection that WAITS for locks instead of failing instantly.
+
+    The dashboard reads/writes the same SQLite files that the automation loop (and
+    manual fetch/sync) write to. A plain _db_conn(path) has a 0-second busy
+    timeout, so it raises "database is locked" the moment another writer holds the
+    lock. Setting WAL + a long busy_timeout makes it wait briefly instead — which
+    removes those lock errors on a busy single-file DB.
+    """
+    conn = sqlite3.connect(path, timeout=120.0)
+    try:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 120000")  # wait up to 120s for a lock
+    except Exception:
+        pass
+    return conn
+
+
 # Activity and error tracking
 activity_log = deque(maxlen=50)
 error_log = deque(maxlen=10)
@@ -124,6 +144,7 @@ RUNTIME_LOG_FILES = (
     'dc_fetch_errors.log',
     'dc_sync.log',
     'dc_sync_errors.log',
+    'auto_updater.log',
 )
 
 
@@ -135,49 +156,215 @@ def ensure_runtime_support_files() -> None:
     except Exception:
         pass
 
+    # Pre-create only TODAY's DATED log files (app-YYYY-MM-DD.log, …), not the
+    # undated base names. Touching the undated names left a pile of empty 0 KB
+    # files (app.log, customer_fetch.log, …) that the handlers never write to
+    # (they write dated files), which looked broken. Dated files are the single
+    # source going forward.
+    from logging_utils import dated_log_path
+
     configured_log = cfg.get_env('LOG_FILE', 'logs/app.log') or 'logs/app.log'
     configured_path = Path(configured_log)
     if not configured_path.is_absolute():
         configured_path = BASE_DIR / configured_log
 
-    log_paths = {configured_path}
-    log_paths.update(log_dir / name for name in RUNTIME_LOG_FILES)
+    base_paths = {configured_path}
+    base_paths.update(log_dir / name for name in RUNTIME_LOG_FILES)
 
-    for log_path in log_paths:
+    for base_path in base_paths:
         try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_path.touch(exist_ok=True)
+            dated = Path(dated_log_path(str(base_path)))
+            dated.parent.mkdir(parents=True, exist_ok=True)
+            dated.touch(exist_ok=True)
         except Exception:
             pass
 
+    # Retention: delete dated log files (customer_fetch-YYYY-MM-DD.log, …) older than
+    # LOG_RETENTION_DAYS (default 15). Runs at startup so it works even when the EXE
+    # was off at a midnight boundary.
+    try:
+        from logging_utils import cleanup_old_dated_logs
+        cleanup_old_dated_logs(log_dir)
+    except Exception:
+        pass
+
+    # Backstop: trim any leftover UNDATED oversized log files from an older build
+    # (app.log / dc_fetch.log etc.). New builds only write dated files, but a client
+    # upgrading in place may still have a multi-GB undated file sitting there.
+    _trim_oversized_logs(log_dir, cap_bytes=5 * 1024 * 1024, keep_bytes=2 * 1024 * 1024)
+
+
+def _trim_oversized_logs(log_dir, cap_bytes=5 * 1024 * 1024, keep_bytes=2 * 1024 * 1024) -> None:
+    """Truncate every *.log in log_dir larger than cap_bytes down to its last keep_bytes."""
+    try:
+        import os as _os
+        for entry in Path(log_dir).glob('*.log'):
+            try:
+                size = entry.stat().st_size
+                if size <= cap_bytes:
+                    continue
+                with open(entry, 'rb') as f:
+                    f.seek(-keep_bytes, _os.SEEK_END)
+                    f.readline()  # drop partial line
+                    tail = f.read()
+                with open(entry, 'wb') as f:
+                    f.write(b'[log trimmed on startup - older entries removed]\n')
+                    f.write(tail)
+                logger.info("Trimmed oversized log %s (%.0f MB -> %.0f MB)",
+                            entry.name, size / 1048576, len(tail) / 1048576)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _read_tail(log_path, max_bytes=524288):
+    """Read only the last `max_bytes` of a (possibly multi-GB) log file and return
+    its lines. NEVER read the whole file — these logs can grow to gigabytes, and
+    reading them fully would spike RAM + disk on every call (the client saw 5 GB /
+    111 MB/s from exactly this). 512 KB tail covers hundreds of lines."""
+    import os as _os
+    try:
+        size = _os.path.getsize(log_path)
+        with open(log_path, 'rb') as f:
+            if size > max_bytes:
+                f.seek(-max_bytes, _os.SEEK_END)
+                f.readline()  # drop partial first line
+            data = f.read()
+        return data.decode('utf-8', errors='ignore').splitlines()
+    except Exception:
+        return []
+
+
+def _today_log_path(log_file):
+    """Resolve a base log name (e.g. 'customer_fetch.log') to TODAY's dated file
+    ('customer_fetch-YYYY-MM-DD.log'). The dashboard only shows the current day."""
+    from logging_utils import dated_log_path
+    return Path(dated_log_path(str(Path(BASE_DIR) / 'logs' / log_file)))
+
 
 def get_recent_file_logs(log_file, lines=20):
-    """Get recent lines from a log file"""
+    """Get recent lines from TODAY's dated log file (tail-only)."""
     try:
-        log_path = Path(BASE_DIR) / 'logs' / log_file
+        log_path = _today_log_path(log_file)
         if not log_path.exists():
             return []
-        with open(log_path, 'r', encoding='utf-8', errors='ignore') as f:
-            all_lines = f.readlines()
-            return [line.strip() for line in all_lines[-lines:]]
+        return [ln.strip() for ln in _read_tail(log_path)[-lines:]]
     except Exception:
         return []
 
 
 def get_log_excerpt_by_keyword(log_file, keyword, lines=80):
-    """Return up to `lines` log lines containing keyword; fallback to tail if none."""
+    """Return up to `lines` log lines (from TODAY's dated file) containing keyword;
+    fallback to tail if none. Scans only the TAIL of the file."""
     try:
-        from pathlib import Path as _Path
-        log_path = _Path(str(BASE_DIR)) / 'logs' / log_file
+        log_path = _today_log_path(log_file)
         if not log_path.exists():
             return []
-        data = log_path.read_text(encoding='utf-8', errors='ignore').splitlines()
+        data = _read_tail(log_path)
         keyword_lower = (keyword or '').lower()
         matched = [ln for ln in data if keyword_lower in ln.lower()] if keyword_lower else []
         source = matched if matched else data
         return source[-lines:]
     except Exception:
         return []
+
+
+def _row_get(row, key, default=None):
+    """Safely read a column from a sqlite3.Row, returning default if the column
+    is absent. Guards the detail endpoints against schema drift on older client
+    databases (a missing column would otherwise raise and break the View modal)."""
+    try:
+        if row is None:
+            return default
+        return row[key] if key in row.keys() else default
+    except Exception:
+        return default
+
+
+def _guard_operation(label):
+    """Decorator: reject a heavy manual fetch/sync if one is already running
+    (manual or automation). Prevents repeated clicks / overlap from piling up
+    concurrent fetches, which multiplies Tally load + memory and can hang the box."""
+    from functools import wraps
+
+    def deco(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            mgr = get_manager()
+            # WAIT for the lock (queue behind the automation's ~10s cycle) instead of
+            # failing instantly — otherwise the constantly-running invoice automation
+            # would make manual actions reject with "another fetch/sync is running".
+            if not mgr.acquire_operation_blocking(label, timeout=180.0):
+                return jsonify({'success': False,
+                                'error': 'System busy — automation did not free up in time. Please try again.'}), 409
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                mgr.release_operation()
+        return wrapper
+    return deco
+
+
+# ---- Async manual operations --------------------------------------------------
+# Heavy manual fetch/sync must NOT run inside the HTTP request (it blocks for 50s+
+# on a slow Tally; the browser connection can drop so the button never re-enables
+# and the terminal can't show live progress). Instead the trigger starts the work
+# in a background thread, returns immediately, and the UI polls /api/operation/status
+# for live state + completion. The automation's global lock is held for the whole
+# background run, so manual + automation never overlap.
+_async_op = {'running': False, 'label': None, 'started_at': None,
+             'finished_at': None, 'ok': None, 'detail': None}
+_async_op_lock = threading.Lock()
+
+
+def _start_async_operation(label, work):
+    """Start work() in a daemon thread. The thread WAITS for the global op lock
+    (shared with the automation loop) instead of failing instantly — so a manual
+    Fetch/Sync queues behind the automation's ~10s invoice cycle rather than being
+    rejected with 'another fetch/sync is running'. Only a SECOND manual click while
+    one is already in progress is rejected. Returns (started: bool, message: str)."""
+    mgr = get_manager()
+    # Reject only a duplicate MANUAL operation (double-click), not contention with
+    # the automation (which the background thread will wait out).
+    with _async_op_lock:
+        if _async_op.get('running'):
+            return False, 'A manual fetch/sync is already running. Please wait for it to finish.'
+        _async_op.update(running=True, label=label, started_at=datetime.now().isoformat(),
+                         finished_at=None, ok=None, detail='waiting for automation to finish...')
+
+    def _runner():
+        ok, detail = True, 'completed'
+        acquired = False
+        try:
+            # Wait up to 3 min for the automation's 10s cycle to release the lock.
+            acquired = mgr.acquire_operation_blocking(label, timeout=180.0)
+            if not acquired:
+                ok, detail = False, 'System busy (automation did not free up in time). Please try again.'
+                return
+            result = work()
+            if isinstance(result, str):
+                detail = result
+        except Exception as exc:
+            ok, detail = False, str(exc)
+            logger.exception("Async operation '%s' failed", label)
+            dashboard_logger.write_log(f"=== {label} FAILED: {detail} ===")
+        finally:
+            if acquired:
+                mgr.release_operation()
+            with _async_op_lock:
+                _async_op.update(running=False, finished_at=datetime.now().isoformat(),
+                                 ok=ok, detail=detail)
+
+    threading.Thread(target=_runner, daemon=True, name=f'op-{label}').start()
+    return True, 'started'
+
+
+@app.route('/api/operation/status')
+def api_operation_status():
+    """Current manual operation state — polled by the UI for live status/completion."""
+    with _async_op_lock:
+        return jsonify(dict(_async_op))
 
 
 def get_env_path() -> str:
@@ -264,6 +451,33 @@ def _dashboard_control_hosts() -> list[str]:
     return hosts
 
 
+def _single_instance_guard() -> None:
+    """Exit immediately if a healthy dashboard is ALREADY serving the port.
+
+    Prevents duplicate instances piling up (e.g. the logon task fires AND the user
+    double-clicks the exe, or the auto-updater relaunches). Unlike the old 'toggle'
+    behaviour, this leaves the EXISTING instance running and just exits the new one —
+    true single-instance. Opt out with SINGLE_INSTANCE=false (e.g. dev on two ports).
+    """
+    if not _env_flag('SINGLE_INSTANCE', 'true'):
+        return
+    for host in _dashboard_control_hosts():
+        try:
+            resp = requests.get(f'http://{host}:{config.WEB_UI_PORT}/api/status', timeout=1.0)
+            if resp.status_code == 200:
+                logger.info("Another dashboard instance is already running on %s:%s — exiting (single instance).",
+                            host, config.WEB_UI_PORT)
+                try:
+                    dashboard_logger.write_log("=== DUPLICATE LAUNCH — existing instance running, this one exits ===")
+                except Exception:
+                    pass
+                os._exit(0)
+        except requests.RequestException:
+            continue
+        except Exception:
+            continue
+
+
 def maybe_toggle_existing_instance_on_launch() -> None:
     """If another dashboard instance is already running, request it to close and exit."""
     default_toggle = 'true' if getattr(sys, 'frozen', False) else 'false'
@@ -326,7 +540,7 @@ def api_status():
     dup_breakdown = {}
 
     try:
-        conn = sqlite3.connect(config.SQLITE_DB_PATH)
+        conn = _db_conn(config.SQLITE_DB_PATH)
         cursor = conn.cursor()
 
         cursor.execute('SELECT COUNT(*) FROM customers')
@@ -749,20 +963,11 @@ def api_logs_clear():
 
 @app.route('/api/trigger/fetch_invoices', methods=['POST'])
 def trigger_fetch_invoices():
-    """Manually trigger invoice/DC fetch"""
-    try:
+    """Manually trigger invoice/DC fetch (runs in background)."""
+    def _work():
         from fetch_invoices import build_config, run_once
         from types import SimpleNamespace
-        
-        with activity_lock:
-            activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Manual Fetch Invoices',
-                'status': 'started'
-            })
-        
         dashboard_logger.write_log("=== MANUAL: FETCH INVOICES STARTED ===")
-        
         args = SimpleNamespace(
             config=cfg.resolve_env_path(ROOT_DIR),
             db_path=cfg.get_env("TALLY_DB_PATH"),
@@ -773,37 +978,34 @@ def trigger_fetch_invoices():
             to_date=cfg.get_env("TALLY_TO_DATE"),
             days_back=cfg.get_env_int("TALLY_DAYS_BACK"),
             fetch_stock=cfg.get_env_bool("TALLY_FETCH_STOCK", False),
-            dry_run=False,
-            log_level=cfg.get_env("LOG_LEVEL", "INFO"),
-            log_json=cfg.get_env_bool("LOG_JSON", False),
-            log_file=None
+            dry_run=False, log_level=cfg.get_env("LOG_LEVEL", "INFO"),
+            log_json=cfg.get_env_bool("LOG_JSON", False), log_file=None,
         )
-        
-        fetch_config = build_config(args)
-        stats = run_once(fetch_config)
-        
+        stats = run_once(build_config(args))
         dashboard_logger.write_log(f"=== MANUAL: FETCH INVOICES COMPLETED - {stats} ===")
-        
         with activity_lock:
             activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Manual Fetch Invoices',
+                'time': datetime.now().isoformat(), 'action': 'Manual Fetch Invoices',
                 'status': 'success',
-                'detail': f"Created: {stats.get('created', 0)}, Updated: {stats.get('updated', 0)}"
+                'detail': f"Created: {stats.get('created', 0)}, Updated: {stats.get('updated', 0)}",
             })
-        
-        return jsonify({'success': True, 'stats': stats})
-    except Exception as e:
-        logger.exception("Failed to fetch invoices")
-        dashboard_logger.write_log(f"=== MANUAL: FETCH INVOICES FAILED - {str(e)} ===")
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return f"DCs fetched: created={stats.get('created', 0)}, updated={stats.get('updated', 0)}"
+
+    started, msg = _start_async_operation('manual_fetch_invoices', _work)
+    if not started:
+        return jsonify({'success': False, 'error': msg}), 409
+    return jsonify({'success': True, 'started': True,
+                    'message': 'DC fetch started — watch the terminal for live progress.'})
 
 
 @app.route('/api/trigger/fetch_master', methods=['POST'])
+@_guard_operation('manual_fetch_master')
 def trigger_fetch_master():
     """Manually trigger master data fetch (customers + products)"""
     try:
-        from fetch_customers import fetch_customers_from_all_companies
+        # Manual master fetch = TRUE full fetch (not incremental), so it re-applies
+        # the billing-as-delivery merge + multiple addresses to every customer.
+        from fetch_customers import fetch_customers_from_all_companies as fetch_customers_smart
         from fetch_products import fetch_products_from_all_companies
 
         with activity_lock:
@@ -824,7 +1026,7 @@ def trigger_fetch_master():
             dashboard_logger.write_log("Product fetch skipped (AUTO_FETCH_PRODUCTS=false)")
 
         if cfg.get_env_bool("AUTO_FETCH_CUSTOMERS", False):
-            cust_stats = fetch_customers_from_all_companies()
+            cust_stats = fetch_customers_smart()
         else:
             dashboard_logger.write_log("Customer fetch skipped (AUTO_FETCH_CUSTOMERS=false)")
 
@@ -845,20 +1047,24 @@ def trigger_fetch_master():
         return jsonify({'success': False, 'error': str(e)}), 500
 @app.route('/api/trigger/fetch_customers', methods=['POST'])
 def trigger_fetch_customers():
-    """Manually trigger customer fetch from Tally"""
+    """Manually trigger customer fetch from Tally (runs in background)."""
     if not cfg.get_env_bool("AUTO_FETCH_CUSTOMERS", False):
         return jsonify({'success': False, 'error': 'Customer fetch is disabled (AUTO_FETCH_CUSTOMERS=false)'}), 400
-    try:
+
+    def _work():
+        # The manual "Full Customer Fetch" button does a TRUE full fetch of EVERY
+        # customer — NOT the incremental (ALTERID-based) path. Incremental skips
+        # customers whose Tally ALTERID is unchanged, so it would NOT re-apply the
+        # billing-as-delivery merge / multiple-address refresh to existing customers.
+        # "Full" must mean full. (The daily automation still uses the light
+        # incremental path.)
         from fetch_customers import fetch_customers_from_all_companies
-
-        dashboard_logger.write_log("=== MANUAL: FETCH CUSTOMERS STARTED ===")
-
+        dashboard_logger.write_log("=== MANUAL: FULL FETCH CUSTOMERS STARTED ===")
         stats = fetch_customers_from_all_companies()
-
         dashboard_logger.write_log(
-            f"=== MANUAL: FETCH CUSTOMERS COMPLETED - new={stats.get('new_saved', 0)}, updated={stats.get('updated', 0)} ==="
+            f"=== MANUAL: FULL FETCH CUSTOMERS COMPLETED - new={stats.get('new_saved', 0)}, "
+            f"updated={stats.get('updated', 0)} ==="
         )
-
         with activity_lock:
             activity_log.appendleft({
                 'time': datetime.now().isoformat(),
@@ -866,65 +1072,46 @@ def trigger_fetch_customers():
                 'status': 'success',
                 'detail': f"New: {stats.get('new_saved', 0)}, Updated: {stats.get('updated', 0)}"
             })
+        return f"Customers fetched: new={stats.get('new_saved', 0)}, updated={stats.get('updated', 0)}"
 
-        return jsonify({'success': True, 'stats': stats})
-    except Exception as e:
-        logger.exception("Failed to fetch customers")
-        dashboard_logger.write_log(f"=== MANUAL: FETCH CUSTOMERS FAILED - {str(e)} ===")
-
-        with activity_lock:
-            activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Fetch Customers',
-                'status': 'error',
-                'detail': str(e)
-            })
-
-        return jsonify({'success': False, 'error': str(e)}), 500
+    started, msg = _start_async_operation('manual_fetch_customers', _work)
+    if not started:
+        return jsonify({'success': False, 'error': msg}), 409
+    return jsonify({'success': True, 'started': True,
+                    'message': 'Customer fetch started — watch the terminal for live progress.'})
 
 
 @app.route('/api/trigger/fetch_products', methods=['POST'])
 def trigger_fetch_products():
-    """Manually trigger product fetch from Tally"""
+    """Manually trigger product fetch from Tally (runs in background)."""
     if not cfg.get_env_bool("AUTO_FETCH_PRODUCTS", False):
         return jsonify({'success': False, 'error': 'Product fetch is disabled (AUTO_FETCH_PRODUCTS=false)'}), 400
-    try:
+
+    def _work():
         from fetch_products import fetch_products_from_all_companies
-
         dashboard_logger.write_log("=== MANUAL: FETCH PRODUCTS STARTED ===")
-
         stats = fetch_products_from_all_companies()
-
         dashboard_logger.write_log(
             f"=== MANUAL: FETCH PRODUCTS COMPLETED - new={stats.get('new_saved', 0)}, updated={stats.get('updated', 0)} ==="
         )
-
         with activity_lock:
             activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Fetch Products',
+                'time': datetime.now().isoformat(), 'action': 'Fetch Products',
                 'status': 'success',
-                'detail': f"New: {stats.get('new_saved', 0)}, Updated: {stats.get('updated', 0)}"
+                'detail': f"New: {stats.get('new_saved', 0)}, Updated: {stats.get('updated', 0)}",
             })
+        return f"Products fetched: new={stats.get('new_saved', 0)}, updated={stats.get('updated', 0)}"
 
-        return jsonify({'success': True, 'stats': stats})
-    except Exception as e:
-        logger.exception("Failed to fetch products")
-        dashboard_logger.write_log(f"=== MANUAL: FETCH PRODUCTS FAILED - {str(e)} ===")
-
-        with activity_lock:
-            activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Fetch Products',
-                'status': 'error',
-                'detail': str(e)
-            })
-
-        return jsonify({'success': False, 'error': str(e)}), 500
+    started, msg = _start_async_operation('manual_fetch_products', _work)
+    if not started:
+        return jsonify({'success': False, 'error': msg}), 409
+    return jsonify({'success': True, 'started': True,
+                    'message': 'Product fetch started — watch the terminal for live progress.'})
 
 
 
 @app.route('/api/trigger/sync', methods=['POST'])
+@_guard_operation('manual_sync_all')
 def trigger_sync():
     """Manually trigger sync to Catalytics"""
     try:
@@ -1005,119 +1192,79 @@ def trigger_sync():
 
 @app.route('/api/trigger/sync_customers', methods=['POST'])
 def trigger_sync_customers():
-    """Manually trigger customer sync to Catalytics"""
-    try:
+    """Manually trigger customer sync to Catalytics (runs in background)."""
+    def _work():
         from sync_customers import build_config, run_once
         from types import SimpleNamespace
-
         dashboard_logger.write_log("=== MANUAL: SYNC CUSTOMERS STARTED ===")
-
         args = SimpleNamespace(
-            config=cfg.resolve_env_path(ROOT_DIR),
-            db_path=None,
+            config=cfg.resolve_env_path(ROOT_DIR), db_path=None,
             api_base_url=cfg.get_env("CATALYTICS_API_BASE_URL"),
             entity_id=cfg.get_env_int("CATALYTICS_ENTITY_ID"),
             company=cfg.get_env("TALLY_COMPANY"),
             batch_size=cfg.get_env_int("SYNC_BATCH_SIZE", 10),
             limit=cfg.get_env_int("SYNC_LIMIT", 200),
             max_attempts=cfg.get_env_int("SYNC_MAX_ATTEMPTS", 5),
-            dry_run=False,
-            log_level=cfg.get_env("LOG_LEVEL", "INFO"),
-            log_json=False,
-            log_file=None
+            dry_run=False, log_level=cfg.get_env("LOG_LEVEL", "INFO"),
+            log_json=False, log_file=None,
         )
-        
-        config_obj = build_config(args)
-        stats = run_once(config_obj)
-        
+        stats = run_once(build_config(args))
         dashboard_logger.write_log(f"=== MANUAL: SYNC CUSTOMERS COMPLETED - {stats.get('ok', 0)} synced ===")
-        
         with activity_lock:
             activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Sync Customers',
-                'status': 'success',
-                'detail': f"{stats.get('ok', 0)} synced"
+                'time': datetime.now().isoformat(), 'action': 'Sync Customers',
+                'status': 'success', 'detail': f"{stats.get('ok', 0)} synced",
             })
-        
-        return jsonify({'success': True, 'stats': stats})
-    except Exception as e:
-        logger.exception("Failed to sync customers")
-        dashboard_logger.write_log(f"=== MANUAL: SYNC CUSTOMERS FAILED - {str(e)} ===")
-        
-        with activity_lock:
-            activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Sync Customers',
-                'status': 'error',
-                'detail': str(e)
-            })
-        
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return f"Customers synced: ok={stats.get('ok', 0)}, failed={stats.get('failed', 0)}"
+
+    started, msg = _start_async_operation('manual_sync_customers', _work)
+    if not started:
+        return jsonify({'success': False, 'error': msg}), 409
+    return jsonify({'success': True, 'started': True,
+                    'message': 'Customer sync started — watch the terminal for live progress.'})
 
 
 @app.route('/api/trigger/sync_products', methods=['POST'])
 def trigger_sync_products():
-    """Manually trigger product sync to Catalytics"""
-    try:
+    """Manually trigger product sync to Catalytics (runs in background)."""
+    def _work():
         from sync_products import build_config, run_once
         from types import SimpleNamespace
-
         dashboard_logger.write_log("=== MANUAL: SYNC PRODUCTS STARTED ===")
-
         args = SimpleNamespace(
-            config=cfg.resolve_env_path(ROOT_DIR),
-            db_path=None,
+            config=cfg.resolve_env_path(ROOT_DIR), db_path=None,
             api_base_url=cfg.get_env("CATALYTICS_API_BASE_URL"),
             entity_id=cfg.get_env_int("CATALYTICS_ENTITY_ID"),
             company=cfg.get_env("TALLY_COMPANY"),
             batch_size=cfg.get_env_int("SYNC_BATCH_SIZE", 10),
             limit=cfg.get_env_int("SYNC_LIMIT", 200),
             max_attempts=cfg.get_env_int("SYNC_MAX_ATTEMPTS", 5),
-            dry_run=False,
-            log_level=cfg.get_env("LOG_LEVEL", "INFO"),
-            log_json=False,
-            log_file=None
+            dry_run=False, log_level=cfg.get_env("LOG_LEVEL", "INFO"),
+            log_json=False, log_file=None,
         )
-        
-        config_obj = build_config(args)
-        stats = run_once(config_obj)
-        
+        stats = run_once(build_config(args))
         dashboard_logger.write_log(f"=== MANUAL: SYNC PRODUCTS COMPLETED - {stats.get('ok', 0)} synced ===")
-        
         with activity_lock:
             activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Sync Products',
-                'status': 'success',
-                'detail': f"{stats.get('ok', 0)} synced"
+                'time': datetime.now().isoformat(), 'action': 'Sync Products',
+                'status': 'success', 'detail': f"{stats.get('ok', 0)} synced",
             })
-        
-        return jsonify({'success': True, 'stats': stats})
-    except Exception as e:
-        logger.exception("Failed to sync products")
-        dashboard_logger.write_log(f"=== MANUAL: SYNC PRODUCTS FAILED - {str(e)} ===")
-        
-        with activity_lock:
-            activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Sync Products',
-                'status': 'error',
-                'detail': str(e)
-            })
-        
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return f"Products synced: ok={stats.get('ok', 0)}, failed={stats.get('failed', 0)}"
+
+    started, msg = _start_async_operation('manual_sync_products', _work)
+    if not started:
+        return jsonify({'success': False, 'error': msg}), 409
+    return jsonify({'success': True, 'started': True,
+                    'message': 'Product sync started — watch the terminal for live progress.'})
 
 
 @app.route('/api/trigger/sync_invoices', methods=['POST'])
 def trigger_sync_invoices():
-    """Manually trigger invoice/DC sync to Catalytics"""
-    try:
+    """Manually trigger invoice/DC sync to Catalytics (runs in background)."""
+    def _work():
         from sync_catalytics import build_config, run_once
         from types import SimpleNamespace
-        
         dashboard_logger.write_log("=== MANUAL: SYNC INVOICES STARTED ===")
-        
         args = SimpleNamespace(
             config=cfg.resolve_env_path(ROOT_DIR),
             db_path=cfg.get_env("TALLY_DB_PATH"),
@@ -1128,79 +1275,85 @@ def trigger_sync_invoices():
             limit=cfg.get_env_int("SYNC_LIMIT", 200),
             max_attempts=cfg.get_env_int("SYNC_MAX_ATTEMPTS", 5),
             allow_tally_fetch=cfg.get_env_bool("SYNC_ALLOW_TALLY_FETCH", False),
-            dry_run=False,
-            log_level=cfg.get_env("LOG_LEVEL", "INFO"),
-            log_json=False,
-            log_file=None
+            dry_run=False, log_level=cfg.get_env("LOG_LEVEL", "INFO"),
+            log_json=False, log_file=None,
         )
-        
-        config_obj = build_config(args)
-        stats = run_once(config_obj)
-        
+        stats = run_once(build_config(args))
         dashboard_logger.write_log(f"=== MANUAL: SYNC INVOICES COMPLETED - {stats.get('ok', 0)} synced ===")
-        
         with activity_lock:
             activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Sync Invoices',
-                'status': 'success',
-                'detail': f"{stats.get('ok', 0)} synced"
+                'time': datetime.now().isoformat(), 'action': 'Sync Invoices',
+                'status': 'success', 'detail': f"{stats.get('ok', 0)} synced",
             })
-        
-        return jsonify({'success': True, 'stats': stats})
-    except Exception as e:
-        logger.exception("Failed to sync invoices")
-        dashboard_logger.write_log(f"=== MANUAL: SYNC INVOICES FAILED - {str(e)} ===")
-        
-        with activity_lock:
-            activity_log.appendleft({
-                'time': datetime.now().isoformat(),
-                'action': 'Sync Invoices',
-                'status': 'error',
-                'detail': str(e)
-            })
-        
-        return jsonify({'success': False, 'error': str(e)}), 500
+        return f"DCs synced: ok={stats.get('ok', 0)}, failed={stats.get('failed', 0)}"
+
+    started, msg = _start_async_operation('manual_sync_invoices', _work)
+    if not started:
+        return jsonify({'success': False, 'error': msg}), 409
+    return jsonify({'success': True, 'started': True,
+                    'message': 'DC sync started — watch the terminal for live progress.'})
+
+
+def _page_params():
+    """Parse page/page_size/search/status filters for the data endpoints.
+    Server-side pagination keeps the dashboard light on low-end client PCs — it
+    never loads all rows, only the requested page."""
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+    except Exception:
+        page = 1
+    try:
+        page_size = min(200, max(1, int(request.args.get('page_size', 50))))
+    except Exception:
+        page_size = 50
+    search = (request.args.get('search', '') or '').strip()
+    status = (request.args.get('status', 'all') or 'all').strip().lower()  # all|synced|pending
+    return page, page_size, (page - 1) * page_size, search, status
+
+
+def _status_clause(status):
+    if status == 'synced':
+        return ' AND is_synced = 1'
+    if status == 'pending':
+        return ' AND COALESCE(is_synced, 0) = 0'
+    return ''
 
 
 @app.route('/api/data/customers')
 def api_data_customers():
-    """Get all customers with sync status"""
+    """Get customers (server-side paginated + searchable)."""
     try:
         import sqlite3 as _sqlite3
-        db_path = config.SQLITE_DB_PATH
-        conn = _sqlite3.connect(db_path)
+        page, page_size, offset, search, status = _page_params()
+        conn = _db_conn(config.SQLITE_DB_PATH)
         conn.row_factory = _sqlite3.Row
 
-        rows = conn.execute('''
+        where = 'WHERE 1=1' + _status_clause(status)
+        params = []
+        if search:
+            where += ' AND (name LIKE ? OR gstin LIKE ? OR phone LIKE ? OR city LIKE ?)'
+            like = f'%{search}%'
+            params += [like, like, like, like]
+
+        total = conn.execute(f'SELECT COUNT(*) FROM customers {where}', params).fetchone()[0]
+        rows = conn.execute(f'''
             SELECT id, name, tally_company, gstin, phone, email, city, state,
                    is_synced, catalytics_id, first_fetched_at, last_sync_at,
                    sync_attempts, last_sync_error
-            FROM customers
+            FROM customers {where}
             ORDER BY first_fetched_at DESC
-        ''').fetchall()
+            LIMIT ? OFFSET ?
+        ''', params + [page_size, offset]).fetchall()
 
-        customers = []
-        for row in rows:
-            customers.append({
-                'id': row[0],
-                'name': row[1],
-                'tally_company': row[2],
-                'gstin': row[3] or '-',
-                'phone': row[4] or '-',
-                'email': row[5] or '-',
-                'city': row[6] or '-',
-                'state': row[7] or '-',
-                'is_synced': bool(row[8]),
-                'catalytics_id': row[9],
-                'first_fetched_at': row[10],
-                'last_sync_at': row[11],
-                'sync_attempts': row[12] or 0,
-                'last_sync_error': row[13]
-            })
+        customers = [{
+            'id': r[0], 'name': r[1], 'tally_company': r[2], 'gstin': r[3] or '-',
+            'phone': r[4] or '-', 'email': r[5] or '-', 'city': r[6] or '-', 'state': r[7] or '-',
+            'is_synced': bool(r[8]), 'catalytics_id': r[9], 'first_fetched_at': r[10],
+            'last_sync_at': r[11], 'sync_attempts': r[12] or 0, 'last_sync_error': r[13],
+        } for r in rows]
 
         conn.close()
-        return jsonify({'customers': customers, 'total': len(customers)})
+        return jsonify({'customers': customers, 'total': total, 'page': page, 'page_size': page_size})
     except Exception as e:
         logger.exception("Failed to fetch customers data")
         return jsonify({'customers': [], 'total': 0, 'error': str(e)}), 500
@@ -1208,41 +1361,39 @@ def api_data_customers():
 
 @app.route('/api/data/products')
 def api_data_products():
-    """Get all products with sync status"""
+    """Get products (server-side paginated + searchable)."""
     try:
         import sqlite3 as _sqlite3
-        db_path = config.SQLITE_DB_PATH
-        conn = _sqlite3.connect(db_path)
+        page, page_size, offset, search, status = _page_params()
+        conn = _db_conn(config.SQLITE_DB_PATH)
         conn.row_factory = _sqlite3.Row
 
-        rows = conn.execute('''
+        where = 'WHERE 1=1' + _status_clause(status)
+        params = []
+        if search:
+            where += ' AND (name LIKE ? OR hsn_code LIKE ? OR description LIKE ?)'
+            like = f'%{search}%'
+            params += [like, like, like]
+
+        total = conn.execute(f'SELECT COUNT(*) FROM products {where}', params).fetchone()[0]
+        rows = conn.execute(f'''
             SELECT id, name, tally_company, hsn_code, unit, rate, description,
                    is_synced, catalytics_id, first_fetched_at, last_sync_at,
                    sync_attempts, last_sync_error
-            FROM products
+            FROM products {where}
             ORDER BY first_fetched_at DESC
-        ''').fetchall()
+            LIMIT ? OFFSET ?
+        ''', params + [page_size, offset]).fetchall()
 
-        products = []
-        for row in rows:
-            products.append({
-                'id': row[0],
-                'name': row[1],
-                'tally_company': row[2],
-                'hsn_code': row[3] or '-',
-                'unit': row[4] or '-',
-                'rate': float(row[5] or 0),
-                'description': row[6] or '-',
-                'is_synced': bool(row[7]),
-                'catalytics_id': row[8],
-                'first_fetched_at': row[9],
-                'last_sync_at': row[10],
-                'sync_attempts': row[11] or 0,
-                'last_sync_error': row[12]
-            })
+        products = [{
+            'id': r[0], 'name': r[1], 'tally_company': r[2], 'hsn_code': r[3] or '-',
+            'unit': r[4] or '-', 'rate': float(r[5] or 0), 'description': r[6] or '-',
+            'is_synced': bool(r[7]), 'catalytics_id': r[8], 'first_fetched_at': r[9],
+            'last_sync_at': r[10], 'sync_attempts': r[11] or 0, 'last_sync_error': r[12],
+        } for r in rows]
 
         conn.close()
-        return jsonify({'products': products, 'total': len(products)})
+        return jsonify({'products': products, 'total': total, 'page': page, 'page_size': page_size})
     except Exception as e:
         logger.exception("Failed to fetch products data")
         return jsonify({'products': [], 'total': 0, 'error': str(e)}), 500
@@ -1250,42 +1401,52 @@ def api_data_products():
 
 @app.route('/api/data/invoices')
 def api_data_invoices():
-    """Get all invoices/DCs with sync status"""
+    """Get invoices/DCs (server-side paginated + searchable)."""
     try:
-        db_path = cfg.get_env("TALLY_DB_PATH")
-        conn = db.connect(db_path)
+        page, page_size, offset, search, status = _page_params()
+        conn = db.connect(cfg.get_env("TALLY_DB_PATH"))
         company_name = cfg.get_env("TALLY_COMPANY", "Unknown")
-        
-        rows = conn.execute('''
+
+        where = 'WHERE 1=1'
+        params = []
+        if status == 'synced':
+            where += ' AND ss.is_synced = 1'
+        elif status == 'pending':
+            where += ' AND COALESCE(ss.is_synced, 0) = 0'
+        if search:
+            where += ' AND (dn.dc_no LIKE ? OR dn.party_ledger_name LIKE ?)'
+            like = f'%{search}%'
+            params += [like, like]
+
+        total = conn.execute(
+            f'SELECT COUNT(*) FROM delivery_notes dn '
+            f'LEFT JOIN sync_status ss ON ss.delivery_note_id = dn.id {where}', params
+        ).fetchone()[0]
+
+        rows = conn.execute(f'''
             SELECT dn.id, dn.dc_no, dn.voucher_date, dn.party_ledger_name, dn.reference,
                    dn.updated_at,
-                   ss.is_synced, ss.attempts, ss.last_attempt_at, ss.synced_at, ss.last_error
+                   ss.is_synced, ss.attempts, ss.last_attempt_at, ss.synced_at, ss.last_error,
+                   (SELECT COALESCE(SUM(di.qty), 0) FROM delivery_note_items di
+                    WHERE di.delivery_note_id = dn.id) AS total_qty
             FROM delivery_notes dn
             LEFT JOIN sync_status ss ON ss.delivery_note_id = dn.id
+            {where}
             ORDER BY dn.updated_at DESC
-        ''').fetchall()
-        
-        invoices = []
-        for row in rows:
-            invoices.append({
-                'id': row[0],
-                'voucher_no': row[1],
-                'tally_company': company_name,
-                'voucher_date': row[2],
-                'customer_name': row[3],
-                'total_amount': 0,
-                'dc_no': row[1] or '-',
-                'is_synced': bool(row[6]) if row[6] is not None else False,
-                'catalytics_dc_id': None,
-                'first_fetched_at': row[5],
-                'last_sync_at': row[9],
-                'sync_attempts': row[7] or 0,
-                'last_sync_error': row[10],
-                'order_status': None
-            })
-        
+            LIMIT ? OFFSET ?
+        ''', params + [page_size, offset]).fetchall()
+
+        invoices = [{
+            'id': row[0], 'voucher_no': row[1], 'tally_company': company_name,
+            'voucher_date': row[2], 'customer_name': row[3], 'total_amount': 0,
+            'total_quantity': row[11] or 0, 'dc_no': row[1] or '-',
+            'is_synced': bool(row[6]) if row[6] is not None else False,
+            'catalytics_dc_id': None, 'first_fetched_at': row[5], 'last_sync_at': row[9],
+            'sync_attempts': row[7] or 0, 'last_sync_error': row[10], 'order_status': None,
+        } for row in rows]
+
         conn.close()
-        return jsonify({'invoices': invoices, 'total': len(invoices)})
+        return jsonify({'invoices': invoices, 'total': total, 'page': page, 'page_size': page_size})
     except Exception as e:
         logger.exception("Failed to fetch invoices data")
         return jsonify({'invoices': [], 'total': 0, 'error': str(e)}), 500
@@ -1408,7 +1569,7 @@ def _refetch_one_customer(customer_id: int) -> dict:
     import tally_api
 
     db_path = config.SQLITE_DB_PATH
-    conn = sqlite3.connect(db_path)
+    conn = _db_conn(db_path)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
@@ -1416,10 +1577,23 @@ def _refetch_one_customer(customer_id: int) -> dict:
             return {'success': False, 'error': 'Customer not found'}
 
         customer_name = (row['name'] or '').strip()
-        company_name = (row['tally_company'] or cfg.get_env('TALLY_COMPANY', '')).strip()
+        stored_company = (row['tally_company'] or '').strip()
         if not customer_name:
             return {'success': False, 'error': 'Customer name is empty'}
-        if not company_name:
+
+        # Build the list of companies to query, ACTIVE companies first. The stored
+        # company may be last financial year's name (e.g. 'CHENNAI OXYGEN 2025-26')
+        # which Tally no longer has loaded — querying it fails with "not found".
+        # Trying the current active company first fixes the FY-rollover refetch and
+        # re-owns the customer to the active company (update_customer writes it).
+        active = [c for c in (config.get_active_companies() or []) if c]
+        companies_to_try = list(active)
+        if stored_company and stored_company not in companies_to_try:
+            companies_to_try.append(stored_company)  # fallback to stored name last
+        env_company = cfg.get_env('TALLY_COMPANY', '').strip()
+        if env_company and env_company not in companies_to_try:
+            companies_to_try.append(env_company)
+        if not companies_to_try:
             return {'success': False, 'error': f'No Tally company configured for "{customer_name}"'}
 
         lookup_name = customer_name
@@ -1431,11 +1605,17 @@ def _refetch_one_customer(customer_id: int) -> dict:
             except Exception:
                 pass
 
-        ledger = tally_api.get_ledger_by_name(company_name, lookup_name, config.TALLY_URL)
-        if not ledger and lookup_name != customer_name:
-            ledger = tally_api.get_ledger_by_name(company_name, customer_name, config.TALLY_URL)
+        ledger = None
+        company_name = companies_to_try[0]
+        for comp in companies_to_try:
+            ledger = tally_api.get_ledger_by_name(comp, lookup_name, config.TALLY_URL)
+            if not ledger and lookup_name != customer_name:
+                ledger = tally_api.get_ledger_by_name(comp, customer_name, config.TALLY_URL)
+            if ledger:
+                company_name = comp  # the active company that found it → re-own here
+                break
         if not ledger:
-            return {'success': False, 'error': f'"{customer_name}" not found in Tally for {company_name}'}
+            return {'success': False, 'error': f'"{customer_name}" not found in Tally for {", ".join(companies_to_try)}'}
 
         customer_data = _map_ledger_to_customer(ledger, company_name)
         updated_name = customer_data.get('name') or customer_name
@@ -1455,7 +1635,7 @@ def _sync_one_customer(customer_id: int) -> dict:
     """Immediately sync a single customer to Catalytics. Returns result dict."""
     import json as _json
     db_path = config.SQLITE_DB_PATH
-    conn = sqlite3.connect(db_path)
+    conn = _db_conn(db_path)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute("SELECT * FROM customers WHERE id = ?", (customer_id,)).fetchone()
@@ -1476,6 +1656,32 @@ def _sync_one_customer(customer_id: int) -> dict:
         for k in ('GSTIN', 'PARTYGSTIN'):
             if isinstance(ledger.get(k), str) and ledger[k].startswith(':'):
                 ledger[k] = ledger[k].lstrip(':')
+
+        # Enrich with the stored/extracted fields so the per-row resync sends the
+        # SAME data as the full sync — most importantly the merged delivery addresses
+        # (which include the billing address). data_json holds only the raw Tally
+        # DELIVERY_ADDRESSES, so without this the billing-as-delivery row would be
+        # dropped and the backend would revert to the un-merged list.
+        try:
+            _daj = row['delivery_addresses_json']
+            if _daj:
+                _das = _json.loads(_daj)
+                if isinstance(_das, list) and _das:
+                    ledger['DELIVERY_ADDRESSES'] = _das
+        except Exception:
+            pass
+        for _col, _key in (('gstin', 'GSTIN'), ('gstin', 'PARTYGSTIN'), ('phone', 'MOBILE'),
+                           ('email', 'EMAIL'), ('pincode', 'PINCODE'), ('address', 'PRIMARY_ADDRESS')):
+            _v = (row[_col] or '').strip() if row[_col] else ''
+            if _v:
+                ledger[_key] = _v
+        _st = (row['state'] or '').strip() if row['state'] else ''
+        if _st:
+            ledger['STATENAME'] = _st
+            ledger.setdefault('STATE', _st)
+        _guid = (row['tally_guid'] or '').strip() if row['tally_guid'] else ''
+        if _guid:
+            ledger['GUID'] = _guid
 
         api_base = cfg.get_env('CATALYTICS_API_BASE_URL', '')
         entity_id = cfg.get_env_int('CATALYTICS_ENTITY_ID')
@@ -1541,7 +1747,7 @@ def _refetch_one_product(product_id: int) -> dict:
     import tally_api
 
     db_path = config.SQLITE_DB_PATH
-    conn = sqlite3.connect(db_path)
+    conn = _db_conn(db_path)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
@@ -1549,15 +1755,31 @@ def _refetch_one_product(product_id: int) -> dict:
             return {'success': False, 'error': 'Product not found'}
 
         product_name = (row['name'] or '').strip()
-        company_name = (row['tally_company'] or cfg.get_env('TALLY_COMPANY', '')).strip()
+        stored_company = (row['tally_company'] or '').strip()
         if not product_name:
             return {'success': False, 'error': 'Product name is empty'}
-        if not company_name:
+
+        # Query ACTIVE companies first (stored one may be last financial year's name
+        # that Tally no longer has loaded). Re-owns the product to the active company.
+        active = [c for c in (config.get_active_companies() or []) if c]
+        companies_to_try = list(active)
+        if stored_company and stored_company not in companies_to_try:
+            companies_to_try.append(stored_company)
+        env_company = cfg.get_env('TALLY_COMPANY', '').strip()
+        if env_company and env_company not in companies_to_try:
+            companies_to_try.append(env_company)
+        if not companies_to_try:
             return {'success': False, 'error': f'No Tally company configured for "{product_name}"'}
 
-        item = tally_api.get_stock_item_by_name(company_name, product_name, config.TALLY_URL)
+        item = None
+        company_name = companies_to_try[0]
+        for comp in companies_to_try:
+            item = tally_api.get_stock_item_by_name(comp, product_name, config.TALLY_URL)
+            if item:
+                company_name = comp
+                break
         if not item:
-            return {'success': False, 'error': f'"{product_name}" not found in Tally for {company_name}'}
+            return {'success': False, 'error': f'"{product_name}" not found in Tally for {", ".join(companies_to_try)}'}
 
         parsed = parse_stock_item_name(product_name)
         if not parsed:
@@ -1595,7 +1817,7 @@ def _sync_one_product(product_id: int) -> dict:
     """Immediately sync a single product to Catalytics. Returns result dict."""
     import json as _json
     db_path = config.SQLITE_DB_PATH
-    conn = sqlite3.connect(db_path)
+    conn = _db_conn(db_path)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute("SELECT * FROM products WHERE id = ?", (product_id,)).fetchone()
@@ -1722,13 +1944,23 @@ def _refetch_one_invoice(invoice_id: int) -> dict:
             "SELECT name, tally_name FROM companies WHERE id = ?",
             (note.get('company_id'),)
         ).fetchone()
-        company = ''
+        stored_company = ''
         if company_row:
-            company = (company_row['tally_name'] or company_row['name'] or '').strip()
-        if not company:
-            company = cfg.get_env('TALLY_COMPANY', '').strip()
-        if not company:
+            stored_company = (company_row['tally_name'] or company_row['name'] or '').strip()
+
+        # Query ACTIVE companies first — the DC's stored company may be last financial
+        # year's name (e.g. 'CHENNAI OXYGEN 2025-26') that Tally no longer has loaded,
+        # which would fail with "not found in Tally". Falls back to the stored name.
+        active = [c for c in (config.get_active_companies() or []) if c]
+        companies_to_try = list(active)
+        if stored_company and stored_company not in companies_to_try:
+            companies_to_try.append(stored_company)
+        env_company = cfg.get_env('TALLY_COMPANY', '').strip()
+        if env_company and env_company not in companies_to_try:
+            companies_to_try.append(env_company)
+        if not companies_to_try:
             return {'success': False, 'error': f'No Tally company configured for DC "{dc_no or invoice_id}"'}
+        company = companies_to_try[0]
 
         search_ranges = []
         seen_ranges = set()
@@ -1752,22 +1984,26 @@ def _refetch_one_invoice(invoice_id: int) -> dict:
         add_range(fy_from, fy_to)
 
         matched_voucher = None
-        for from_date, to_date in search_ranges:
-            vouchers = tally_api.get_delivery_notes(company, tally_url, from_date, to_date)
-            for voucher in vouchers:
-                voucher_guid = _extract_tally_guid(voucher).strip()
-                voucher_dc_no = _normalize_dc_no(voucher).strip()
-                if stored_guid and voucher_guid and voucher_guid == stored_guid:
-                    matched_voucher = dict(voucher)
-                    break
-                if dc_no and voucher_dc_no and voucher_dc_no == dc_no:
-                    matched_voucher = dict(voucher)
+        for comp in companies_to_try:
+            for from_date, to_date in search_ranges:
+                vouchers = tally_api.get_delivery_notes(comp, tally_url, from_date, to_date)
+                for voucher in vouchers:
+                    voucher_guid = _extract_tally_guid(voucher).strip()
+                    voucher_dc_no = _normalize_dc_no(voucher).strip()
+                    if stored_guid and voucher_guid and voucher_guid == stored_guid:
+                        matched_voucher = dict(voucher)
+                        break
+                    if dc_no and voucher_dc_no and voucher_dc_no == dc_no:
+                        matched_voucher = dict(voucher)
+                        break
+                if matched_voucher:
                     break
             if matched_voucher:
+                company = comp  # the company that found it
                 break
 
         if not matched_voucher:
-            return {'success': False, 'error': f'DC "{dc_no or invoice_id}" not found in Tally for {company}'}
+            return {'success': False, 'error': f'DC "{dc_no or invoice_id}" not found in Tally for {", ".join(companies_to_try)}'}
 
         matched_guid = _extract_tally_guid(matched_voucher).strip()
         matched_dc_no = _normalize_dc_no(matched_voucher).strip() or dc_no or str(invoice_id)
@@ -2211,7 +2447,7 @@ def bulk_retry_customers():
         if not ids:
             return jsonify({'success': False, 'error': 'No IDs provided'}), 400
 
-        conn = sqlite3.connect(config.SQLITE_DB_PATH)
+        conn = _db_conn(config.SQLITE_DB_PATH)
         cursor = conn.cursor()
         placeholders = ','.join('?' * len(ids))
         cursor.execute(
@@ -2248,7 +2484,7 @@ def bulk_retry_products():
         if not ids:
             return jsonify({'success': False, 'error': 'No IDs provided'}), 400
 
-        conn = sqlite3.connect(config.SQLITE_DB_PATH)
+        conn = _db_conn(config.SQLITE_DB_PATH)
         cursor = conn.cursor()
         placeholders = ','.join('?' * len(ids))
         cursor.execute(
@@ -2316,56 +2552,50 @@ def bulk_retry_invoices():
 def api_customer_detail(customer_id):
     """Get detailed customer information"""
     try:
-        conn = sqlite3.connect(config.SQLITE_DB_PATH)
+        conn = _db_conn(config.SQLITE_DB_PATH)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
-        cursor.execute('''
-            SELECT id, name, tally_company, tally_guid, gstin, pan, address,
-                   state, city, pincode, phone, email,
-                   is_synced, catalytics_id, sync_attempts, last_sync_error,
-                   first_fetched_at, last_updated_at, last_sync_at,
-                   data_json, sync_request_json, last_response_json,
-                   delivery_addresses_json
-            FROM customers
-            WHERE id = ?
-        ''', (customer_id,))
+        # SELECT * + safe column access so an older client DB missing a newer
+        # column (e.g. delivery_addresses_json) cannot crash the View modal.
+        cursor.execute('SELECT * FROM customers WHERE id = ?', (customer_id,))
         row = cursor.fetchone()
         conn.close()
         if not row:
             return jsonify({'error': 'Customer not found'}), 404
-        name = row['name']
+        name = _row_get(row, 'name') or ''
         # Parse the stored delivery (ship-to) addresses so the UI can show them.
         try:
-            _delivery_addresses = json.loads(row['delivery_addresses_json']) if row['delivery_addresses_json'] else []
+            _da_raw = _row_get(row, 'delivery_addresses_json')
+            _delivery_addresses = json.loads(_da_raw) if _da_raw else []
             if not isinstance(_delivery_addresses, list):
                 _delivery_addresses = []
         except Exception:
             _delivery_addresses = []
         return jsonify({
             'customer': {
-                'id': row['id'],
+                'id': _row_get(row, 'id'),
                 'name': name,
-                'tally_company': row['tally_company'] or '',
-                'tally_guid': row['tally_guid'] or '',
-                'gstin': row['gstin'] or '',
-                'pan': row['pan'] or '',
-                'address': row['address'] or '',
+                'tally_company': _row_get(row, 'tally_company') or '',
+                'tally_guid': _row_get(row, 'tally_guid') or '',
+                'gstin': _row_get(row, 'gstin') or '',
+                'pan': _row_get(row, 'pan') or '',
+                'address': _row_get(row, 'address') or '',
                 'delivery_addresses': _delivery_addresses,
-                'state': row['state'] or '',
-                'city': row['city'] or '',
-                'pincode': row['pincode'] or '',
-                'phone': row['phone'] or '',
-                'email': row['email'] or '',
-                'is_synced': bool(row['is_synced']),
-                'catalytics_id': row['catalytics_id'],
-                'sync_attempts': row['sync_attempts'] or 0,
-                'last_sync_error': row['last_sync_error'],
-                'first_fetched_at': row['first_fetched_at'],
-                'last_updated_at': row['last_updated_at'],
-                'last_sync_at': row['last_sync_at'],
-                'data_json': row['data_json'],
-                'sync_request_json': row['sync_request_json'],
-                'last_response_json': row['last_response_json'],
+                'state': _row_get(row, 'state') or '',
+                'city': _row_get(row, 'city') or '',
+                'pincode': _row_get(row, 'pincode') or '',
+                'phone': _row_get(row, 'phone') or '',
+                'email': _row_get(row, 'email') or '',
+                'is_synced': bool(_row_get(row, 'is_synced')),
+                'catalytics_id': _row_get(row, 'catalytics_id'),
+                'sync_attempts': _row_get(row, 'sync_attempts') or 0,
+                'last_sync_error': _row_get(row, 'last_sync_error'),
+                'first_fetched_at': _row_get(row, 'first_fetched_at'),
+                'last_updated_at': _row_get(row, 'last_updated_at'),
+                'last_sync_at': _row_get(row, 'last_sync_at'),
+                'data_json': _row_get(row, 'data_json'),
+                'sync_request_json': _row_get(row, 'sync_request_json'),
+                'last_response_json': _row_get(row, 'last_response_json'),
                 'fetch_log': get_log_excerpt_by_keyword('customer_fetch.log', name),
                 'sync_log': get_log_excerpt_by_keyword('customer_sync.log', name)
             }
@@ -2379,54 +2609,52 @@ def api_customer_detail(customer_id):
 def api_product_detail(product_id):
     """Get detailed product information"""
     try:
-        conn = sqlite3.connect(config.SQLITE_DB_PATH)
+        conn = _db_conn(config.SQLITE_DB_PATH)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
-        cursor.execute('''
-            SELECT id, name, tally_company, tally_guid, hsn_code, unit, rate, description,
-                   product_master_name, variant_name, unit_name,
-                   product_type_code, product_type_name,
-                   gst_applicable, gst_rate, igst_rate, cgst_rate, sgst_rate,
-                   is_synced, catalytics_id, sync_attempts, last_sync_error,
-                   first_fetched_at, last_updated_at, last_sync_at,
-                   data_json, last_response_json
-            FROM products
-            WHERE id = ?
-        ''', (product_id,))
+        # SELECT * + safe column access: resilient to schema drift on older DBs.
+        cursor.execute('SELECT * FROM products WHERE id = ?', (product_id,))
         row = cursor.fetchone()
         conn.close()
         if not row:
             return jsonify({'error': 'Product not found'}), 404
-        name = row['name']
+        name = _row_get(row, 'name') or ''
+
+        def _f(key):
+            try:
+                return float(_row_get(row, key) or 0)
+            except (TypeError, ValueError):
+                return 0.0
+
         return jsonify({
             'product': {
-                'id': row['id'],
+                'id': _row_get(row, 'id'),
                 'name': name,
-                'tally_company': row['tally_company'] or '',
-                'tally_guid': row['tally_guid'] or '',
-                'hsn_code': row['hsn_code'] or '',
-                'unit': row['unit'] or '',
-                'rate': float(row['rate'] or 0),
-                'description': row['description'] or '',
-                'product_master_name': row['product_master_name'] or '',
-                'variant_name': row['variant_name'] or '',
-                'unit_name': row['unit_name'] or '',
-                'product_type_code': row['product_type_code'] or '',
-                'product_type_name': row['product_type_name'] or '',
-                'gst_applicable': row['gst_applicable'] or '',
-                'gst_rate': float(row['gst_rate'] or 0),
-                'igst_rate': float(row['igst_rate'] or 0),
-                'cgst_rate': float(row['cgst_rate'] or 0),
-                'sgst_rate': float(row['sgst_rate'] or 0),
-                'is_synced': bool(row['is_synced']),
-                'catalytics_id': row['catalytics_id'],
-                'sync_attempts': row['sync_attempts'] or 0,
-                'last_sync_error': row['last_sync_error'],
-                'first_fetched_at': row['first_fetched_at'],
-                'last_updated_at': row['last_updated_at'],
-                'last_sync_at': row['last_sync_at'],
-                'data_json': row['data_json'],
-                'last_response_json': row['last_response_json'],
+                'tally_company': _row_get(row, 'tally_company') or '',
+                'tally_guid': _row_get(row, 'tally_guid') or '',
+                'hsn_code': _row_get(row, 'hsn_code') or '',
+                'unit': _row_get(row, 'unit') or '',
+                'rate': _f('rate'),
+                'description': _row_get(row, 'description') or '',
+                'product_master_name': _row_get(row, 'product_master_name') or '',
+                'variant_name': _row_get(row, 'variant_name') or '',
+                'unit_name': _row_get(row, 'unit_name') or '',
+                'product_type_code': _row_get(row, 'product_type_code') or '',
+                'product_type_name': _row_get(row, 'product_type_name') or '',
+                'gst_applicable': _row_get(row, 'gst_applicable') or '',
+                'gst_rate': _f('gst_rate'),
+                'igst_rate': _f('igst_rate'),
+                'cgst_rate': _f('cgst_rate'),
+                'sgst_rate': _f('sgst_rate'),
+                'is_synced': bool(_row_get(row, 'is_synced')),
+                'catalytics_id': _row_get(row, 'catalytics_id'),
+                'sync_attempts': _row_get(row, 'sync_attempts') or 0,
+                'last_sync_error': _row_get(row, 'last_sync_error'),
+                'first_fetched_at': _row_get(row, 'first_fetched_at'),
+                'last_updated_at': _row_get(row, 'last_updated_at'),
+                'last_sync_at': _row_get(row, 'last_sync_at'),
+                'data_json': _row_get(row, 'data_json'),
+                'last_response_json': _row_get(row, 'last_response_json'),
                 'fetch_log': get_log_excerpt_by_keyword('product_fetch.log', name),
                 'sync_log': get_log_excerpt_by_keyword('product_sync.log', name)
             }
@@ -2444,7 +2672,7 @@ def api_invoice_detail(invoice_id):
         if not tally_db_path:
             return jsonify({'error': 'TALLY_DB_PATH not configured'}), 500
 
-        conn = sqlite3.connect(tally_db_path)
+        conn = _db_conn(tally_db_path)
         conn.row_factory = sqlite3.Row
         cursor = conn.cursor()
 
@@ -2483,21 +2711,23 @@ def api_invoice_detail(invoice_id):
                 'voucher_no': dc_no,
                 'dc_no': dc_no,
                 'tally_company': company_name,
-                'voucher_date': row['voucher_date'] or '',
-                'customer_name': row['party_ledger_name'] or '',
-                'reference': row['reference'] or '',
+                'voucher_date': _row_get(row, 'voucher_date') or '',
+                'customer_name': _row_get(row, 'party_ledger_name') or '',
+                'reference': _row_get(row, 'reference') or '',
                 'total_amount': 0,
                 'tax_amount': 0,
-                'is_synced': bool(row['is_synced']) if row['is_synced'] is not None else False,
+                'total_quantity': sum((it.get('qty') or 0) for it in items),
+                'is_synced': bool(_row_get(row, 'is_synced')) if _row_get(row, 'is_synced') is not None else False,
                 'catalytics_dc_id': None,
-                'sync_attempts': row['attempts'] or 0,
-                'last_sync_error': row['last_error'],
-                'last_sync_at': row['synced_at'],
-                'first_fetched_at': row['created_at'],
-                'last_updated_at': row['updated_at'],
-                'data_json': row['data_json'],
+                'sync_attempts': _row_get(row, 'attempts') or 0,
+                'last_sync_error': _row_get(row, 'last_error'),
+                'last_sync_at': _row_get(row, 'synced_at'),
+                'first_fetched_at': _row_get(row, 'created_at'),
+                'last_updated_at': _row_get(row, 'updated_at'),
+                'data_json': _row_get(row, 'data_json'),
+                'items': items,
                 'items_json': json.dumps(items) if items else None,
-                'last_response_json': row['last_response_json'],
+                'last_response_json': _row_get(row, 'last_response_json'),
             }
         })
     except Exception as e:
@@ -2560,7 +2790,7 @@ def verify_data_match():
         prod_total = prod_synced = prod_unsynced = 0
 
         try:
-            conn = sqlite3.connect(config.SQLITE_DB_PATH)
+            conn = _db_conn(config.SQLITE_DB_PATH)
             cursor = conn.cursor()
             cursor.execute("SELECT COUNT(*) FROM customers")
             cust_total = cursor.fetchone()[0]
@@ -2868,7 +3098,18 @@ def maybe_start_automation():
 
 
 def maybe_register_windows_startup():
-    """Register packaged EXE in HKCU Run for auto-start on Windows login."""
+    """Register the packaged EXE to auto-start at Windows logon.
+
+    Uses a Task Scheduler task with HIGHEST privileges — NOT an HKCU Run entry —
+    because the EXE is built with --uac-admin. An HKCU Run launch of an elevated EXE
+    triggers a UAC prompt at login and fails to start silently; a scheduled task with
+    'Run with highest privileges' elevates with no prompt.
+
+    The task is (re)created with /F on EVERY run, so its program path is refreshed to
+    the CURRENT exe location. If the release folder is moved/renamed (e.g. into a new
+    'DEC 8' folder), the task self-heals on the next run instead of failing at login
+    with 0x80070002 (file not found) — which is exactly the failure seen on the client.
+    """
     if os.name != 'nt':
         return
 
@@ -2879,32 +3120,62 @@ def maybe_register_windows_startup():
         logger.info("Skipping Windows startup registration (not running as EXE)")
         return
 
+    app_name = os.getenv('WINDOWS_STARTUP_APP_NAME', 'ChennaiOxygenMiddlewareDashboard').strip() or 'ChennaiOxygenMiddlewareDashboard'
+    exe_path = sys.executable
+    exe_env_path = Path(sys.executable).with_name('.env')
+    env_path = str(exe_env_path if exe_env_path.exists() else cfg.get_env_path())
+
+    # Persist the env path so the elevated task's EXE finds its config.
     try:
         import winreg
-
-        app_name = os.getenv('WINDOWS_STARTUP_APP_NAME', 'ChennaiOxygenMiddlewareDashboard').strip() or 'ChennaiOxygenMiddlewareDashboard'
-        exe_path = f'"{sys.executable}"'
-        exe_env_path = Path(sys.executable).with_name('.env')
-        env_path = str(exe_env_path if exe_env_path.exists() else cfg.get_env_path())
-
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r'Software\Microsoft\Windows\CurrentVersion\Run',
-            0,
-            winreg.KEY_SET_VALUE
-        ) as run_key:
-            winreg.SetValueEx(run_key, app_name, 0, winreg.REG_SZ, exe_path)
-
-        with winreg.CreateKey(
-            winreg.HKEY_CURRENT_USER,
-            r'Environment'
-        ) as env_key:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r'Environment') as env_key:
             winreg.SetValueEx(env_key, 'TALLY_ENV_PATH', 0, winreg.REG_SZ, env_path)
-
-        logger.info(f"Windows startup registration ensured for: {app_name}")
-        logger.info(f"Windows env path ensured for startup: {env_path}")
     except Exception as exc:
-        logger.warning(f"Could not register Windows startup: {exc}")
+        logger.warning("Could not set TALLY_ENV_PATH: %s", exc)
+
+    # Create/refresh the elevated ONLOGON task pointing at the CURRENT exe path.
+    # /F overwrites any existing task (self-heals a stale/broken path).
+    try:
+        result = subprocess.run(
+            ['schtasks', '/Create', '/TN', app_name,
+             '/TR', '"%s"' % exe_path,       # quoted → tolerates spaces in the path
+             '/SC', 'ONLOGON', '/RL', 'HIGHEST', '/F'],
+            capture_output=True, text=True,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        if result.returncode == 0:
+            logger.info("Windows startup task ensured (elevated ONLOGON): %s -> %s", app_name, exe_path)
+            # Remove any stale HKCU Run entries so the EXE isn't ALSO launched a second,
+            # non-elevated time on login (double start / port 8787 clash).
+            try:
+                import winreg
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                    r'Software\Microsoft\Windows\CurrentVersion\Run',
+                                    0, winreg.KEY_SET_VALUE) as run_key:
+                    for _name in {app_name, 'COMiddlewareDashboard', 'ChennaiOxygenMiddlewareDashboard'}:
+                        try:
+                            winreg.DeleteValue(run_key, _name)
+                            logger.info("Removed stale HKCU Run entry: %s", _name)
+                        except FileNotFoundError:
+                            pass
+            except Exception:
+                pass
+            return
+        logger.warning("schtasks /Create failed (rc=%s): %s", result.returncode,
+                       (result.stderr or result.stdout or '').strip())
+    except Exception as exc:
+        logger.warning("Could not create startup scheduled task: %s", exc)
+
+    # Fallback: HKCU Run entry (works if the EXE is not elevated / UAC permits).
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r'Software\Microsoft\Windows\CurrentVersion\Run',
+                            0, winreg.KEY_SET_VALUE) as run_key:
+            winreg.SetValueEx(run_key, app_name, 0, winreg.REG_SZ, '"%s"' % exe_path)
+        logger.info("Fell back to HKCU Run startup entry for: %s", app_name)
+    except Exception as exc:
+        logger.warning("Could not register Windows startup (fallback): %s", exc)
 
 
 # ==================== OFFLINE DC PRINT ====================
@@ -2915,7 +3186,7 @@ def print_dc(voucher_no):
     import json as _json
 
     db_path = cfg.get_env("TALLY_DB_PATH") or config.SQLITE_DB_PATH
-    conn = sqlite3.connect(db_path)
+    conn = _db_conn(db_path)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
@@ -3046,6 +3317,8 @@ def print_dc(voucher_no):
     )
 
 
+
+
 if __name__ == '__main__':
     ensure_runtime_support_files()
 
@@ -3067,6 +3340,11 @@ if __name__ == '__main__':
     _dh = _DashboardLogHandler()
     _dh.setFormatter(logging.Formatter('%(asctime)s - %(levelname)s - %(message)s'))
     logging.getLogger().addHandler(_dh)
+
+    # Single-instance guard: if a healthy dashboard is already serving the port,
+    # exit now BEFORE registering the task / starting automation, so we never run a
+    # duplicate. (Leaves the existing instance running.)
+    _single_instance_guard()
 
     try:
         initialize_configured_databases()

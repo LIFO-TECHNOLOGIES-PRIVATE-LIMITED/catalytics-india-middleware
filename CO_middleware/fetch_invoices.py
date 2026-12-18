@@ -1,6 +1,7 @@
 ﻿import argparse
 from dataclasses import dataclass
 import logging
+import logging.handlers
 import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,7 +22,7 @@ from config import BASE_DIR
 import db
 from db import Database as MasterDatabase
 import tally_api
-from logging_utils import setup_logging
+from logging_utils import setup_logging, DatedDailyFileHandler
 from fetch_products import parse_stock_item_name
 from sync_catalytics import create_auto_ticket
 
@@ -37,7 +38,7 @@ def _attach_dc_fetch_file_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'dc_fetch_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'dc_fetch_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
@@ -51,7 +52,7 @@ def _attach_dc_fetch_error_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'dc_fetch_error_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'dc_fetch_error_file'
     fh.setLevel(logging.ERROR)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))

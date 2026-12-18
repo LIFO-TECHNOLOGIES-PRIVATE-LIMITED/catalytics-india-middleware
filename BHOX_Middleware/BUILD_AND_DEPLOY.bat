@@ -87,6 +87,7 @@ copy /y "Start_Dashboard.bat" "%RELEASE_DIR%\" >nul
 copy /y "Stop_Dashboard.bat" "%RELEASE_DIR%\" >nul
 copy /y "Install_AutoStart.bat" "%RELEASE_DIR%\" >nul
 copy /y "Remove_AutoStart.bat" "%RELEASE_DIR%\" >nul
+copy /y "allow_firewall.bat" "%RELEASE_DIR%\" >nul
 
 echo [OK] Files copied:
 echo   - bhox_dashboard.exe

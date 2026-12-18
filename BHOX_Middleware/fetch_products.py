@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 from datetime import datetime
 from config import config, BASE_DIR
+from logging_utils import DatedDailyFileHandler
 from db import Database
 from tally_client import TallyClient
 
@@ -37,7 +38,7 @@ def _attach_product_fetch_file_handler():
         if getattr(handler, 'name', '') == 'product_fetch_file':
             return
 
-    file_handler = logging.FileHandler(log_path, encoding='utf-8')
+    file_handler = DatedDailyFileHandler(log_path, encoding='utf-8')
     file_handler.setLevel(logging.INFO)
     file_handler.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
     file_handler.name = 'product_fetch_file'

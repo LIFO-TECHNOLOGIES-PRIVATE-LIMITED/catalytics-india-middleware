@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 from datetime import datetime
 from config import config, BASE_DIR
+from logging_utils import DatedDailyFileHandler
 from db import Database
 from verify_sync import SyncVerifier
 import tally_client
@@ -70,7 +71,7 @@ def _attach_invoice_sync_file_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'invoice_sync_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'invoice_sync_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
@@ -86,7 +87,7 @@ def _attach_customer_sync_file_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'customer_sync_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'customer_sync_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
@@ -104,7 +105,7 @@ def _attach_product_sync_file_handler():
         if getattr(handler, 'name', '') == 'product_sync_file':
             return
 
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'product_sync_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
@@ -1009,7 +1010,7 @@ class CatalyticsSyncer:
         if not err_logger.handlers:
             log_path = Path(BASE_DIR) / 'logs' / 'customer_sync_errors.log'
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            fh = logging.FileHandler(log_path, encoding='utf-8')
+            fh = DatedDailyFileHandler(log_path, encoding='utf-8')
             fh.setFormatter(logging.Formatter(
                 '[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'
             ))

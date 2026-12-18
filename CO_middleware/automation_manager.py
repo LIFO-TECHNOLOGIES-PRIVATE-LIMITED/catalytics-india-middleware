@@ -291,6 +291,25 @@ class AutomationManager:
         except RuntimeError:
             pass
 
+    # Public wrappers so manual dashboard triggers share the SAME global lock as the
+    # automation loops. This prevents a manual "Full Fetch/Sync" from running at the
+    # same time as the automation (or as a second click of the same button), which
+    # would double the Tally load and memory use and can hang a small client box.
+    def try_acquire_operation(self, label="manual") -> bool:
+        return self._try_acquire_global(label)
+
+    def acquire_operation_blocking(self, label="manual", timeout=180.0) -> bool:
+        """Wait up to `timeout` seconds for the global op lock. Used by MANUAL
+        dashboard operations so they QUEUE behind the automation's 10s fetch/sync
+        cycle instead of failing instantly with 'another fetch/sync is running'."""
+        acquired = self._global_op_lock.acquire(timeout=timeout)
+        if not acquired:
+            logger.warning("[WAIT TIMEOUT] %s could not acquire op lock within %ss", label, timeout)
+        return acquired
+
+    def release_operation(self):
+        self._release_global()
+
     def _check_tally_connected(self) -> bool:
         """Check if Tally is reachable."""
         try:
@@ -376,7 +395,7 @@ class AutomationManager:
 
         Each run: fetch customers + products from Tally, then sync both to Catalytics.
         """
-        from fetch_customers import fetch_customers_from_all_companies
+        from fetch_customers import fetch_customers_smart
         from fetch_products import fetch_products_from_all_companies
         from sync_catalytics import build_config as build_dc_sync_config, run_once as sync_dc_once
         from sync_customers import build_config as build_customer_sync_config, run_once as sync_customers_once
@@ -391,6 +410,13 @@ class AutomationManager:
         sync_time_str = cfg.get_env("MASTER_SYNC_TIME", "10:00")
         sync_hour, sync_minute = _parse_sync_time(sync_time_str)
         retry_minutes = cfg.get_env_int("MASTER_SYNC_FAILURE_RETRY_MINUTES", 30)
+        # Grace delay before the FIRST (startup) master run, so the dashboard web
+        # server comes up and is usable BEFORE the heavy full fetch+sync begins.
+        # The client's pod stops overnight and starts on login, so without this the
+        # heavy sync would fire the instant the system boots — right when the user is
+        # trying to open localhost:8787 — and the single process would be too busy to
+        # serve the page. Default 120s; set 0 to disable.
+        startup_delay = max(0, cfg.get_env_int("MASTER_SYNC_STARTUP_DELAY_SECONDS", 120) or 0)
 
         first_run = True
         last_run_success = True
@@ -399,15 +425,41 @@ class AutomationManager:
             try:
                 now = datetime.now()
 
+                # On startup, only run immediately if a master sync has NOT already
+                # completed today. This keeps it to once per calendar day even when the
+                # dashboard/EXE is restarted several times (e.g. daily login / pod
+                # restart) — otherwise the heavy full fetch+sync would re-run on every
+                # launch, which is slow and defeats the "daily once" intent.
+                run_now = first_run
                 if first_run:
-                    logger.info("[DAILY MASTER] First run — starting immediately")
                     first_run = False
+                    _last_iso = (self.state.get('last_runs') or {}).get(task)
+                    if _last_iso:
+                        try:
+                            if datetime.fromisoformat(_last_iso).date() == now.date():
+                                run_now = False
+                                logger.info("[DAILY MASTER] Already ran today (%s) — "
+                                            "skipping startup run, waiting for next %02d:%02d",
+                                            _last_iso, sync_hour, sync_minute)
+                        except Exception:
+                            pass
+
+                if run_now:
+                    if startup_delay:
+                        logger.info("[DAILY MASTER] Startup run deferred %ds so the dashboard "
+                                    "comes up first", startup_delay)
+                        if self._wait_stop(task, timeout=startup_delay):
+                            return
+                    logger.info("[DAILY MASTER] Starting run now")
                 else:
                     # Schedule next run
                     if last_run_success:
-                        next_run = now.replace(hour=sync_hour, minute=sync_minute, second=0, microsecond=0)
-                        if next_run <= now:
-                            next_run += timedelta(days=1)
+                        # A successful run means the master sync already happened today,
+                        # so the next daily run is TOMORROW at sync time — never a second
+                        # run later the same day (e.g. a startup run at 09:00 must NOT also
+                        # fire at 10:00).
+                        next_run = (now + timedelta(days=1)).replace(
+                            hour=sync_hour, minute=sync_minute, second=0, microsecond=0)
                         wait_seconds = (next_run - now).total_seconds()
                         wait_desc = "%dh %dm" % (int(wait_seconds // 3600), int((wait_seconds % 3600) // 60))
                         logger.info("[DAILY MASTER] Next run at %s (%s)",
@@ -431,13 +483,25 @@ class AutomationManager:
                     if self._is_stopped(task):
                         return
 
-                # Acquire per-task lock (non-blocking skip if already running)
+                # Acquire per-task lock (non-blocking skip if already running).
+                # A skip must NOT push the run to tomorrow — force the short retry path
+                # so the master sync still happens today (guarantees daily-once).
                 if not self._running_tasks[task].acquire(blocking=False):
-                    logger.info("[SKIP] %s still running from previous cycle", task)
+                    logger.info("[SKIP] %s still running — retry in %dm", task, retry_minutes)
+                    last_run_success = False
                     continue
 
                 try:
-                    if not self._try_acquire_global('daily_master'):
+                    # WAIT for the global lock instead of skipping. The invoice loop
+                    # runs every 10s and holds the lock only during its short cycle, so
+                    # a non-blocking acquire at 10:00 would almost always lose and keep
+                    # deferring the daily master. Blocking (up to 5 min) lets the master
+                    # grab the lock the moment the current invoice cycle finishes —
+                    # guaranteeing the daily fetch+sync actually runs.
+                    if not self._global_op_lock.acquire(timeout=300):
+                        logger.warning("[DAILY MASTER] Could not acquire op lock within 5m "
+                                       "(automation busy) — retry in %dm", retry_minutes)
+                        last_run_success = False
                         continue
 
                     _reload_env_config()
@@ -449,7 +513,7 @@ class AutomationManager:
                     cust_fetch = {'new_saved': 0, 'updated': 0}
                     if cfg.get_env_bool("AUTO_FETCH_CUSTOMERS", False):
                         try:
-                            cust_fetch = fetch_customers_from_all_companies()
+                            cust_fetch = fetch_customers_smart()
                             logger.info("[DAILY MASTER] Customers fetched: new=%d, updated=%d",
                                         cust_fetch.get('new_saved', 0), cust_fetch.get('updated', 0))
                         except Exception as e:
@@ -501,7 +565,11 @@ class AutomationManager:
                         f"sync={prod_sync.get('ok', 0)}) ==="
                     )
 
-                    self._mark_task_complete(task)
+                    # Record a completed run ONLY on success, so the "already ran
+                    # today" gate means "succeeded today". A failed attempt must still
+                    # be retried today (and after a restart), not treated as done.
+                    if success:
+                        self._mark_task_complete(task)
                     last_run_success = success
                     logger.info("[DAILY MASTER] Complete (success=%s)", success)
 
@@ -574,27 +642,31 @@ class AutomationManager:
                         logger.error("DC fetch failed: %s", e, exc_info=True)
                         self._log_to_dashboard(f"=== AUTO: DC FETCH FAILED: {e} ===")
 
-                    # Step 2: Sync any unsynced customers (auto-created by DC fetch)
+                    # Steps 2 & 3: Sync masters that THIS DC fetch just auto-created.
+                    # Only run when the DC fetch actually created/updated vouchers —
+                    # otherwise this would run a FULL customer+product sync every 10s,
+                    # duplicating the daily master sync's job and piling heavy load on
+                    # the single process (which starves the dashboard, especially around
+                    # the 10:00 master run). The daily master sync owns the bulk sync.
                     cust_stats = {'ok': 0, 'failed': 0}
-                    try:
-                        master_args = self._build_master_sync_args()
-                        cust_stats = sync_customers_once(build_customer_sync_config(master_args))
-                        if cust_stats.get('ok', 0) > 0:
-                            logger.info("Customers synced: ok=%d, failed=%d",
-                                        cust_stats.get('ok', 0), cust_stats.get('failed', 0))
-                    except Exception as e:
-                        logger.error("Customer sync failed: %s", e, exc_info=True)
-
-                    # Step 3: Sync any unsynced products (auto-created by DC fetch)
                     prod_stats = {'ok': 0, 'failed': 0}
-                    try:
-                        master_args = self._build_master_sync_args()
-                        prod_stats = sync_products_once(build_product_sync_config(master_args))
-                        if prod_stats.get('ok', 0) > 0:
-                            logger.info("Products synced: ok=%d, failed=%d",
-                                        prod_stats.get('ok', 0), prod_stats.get('failed', 0))
-                    except Exception as e:
-                        logger.error("Product sync failed: %s", e, exc_info=True)
+                    if fetch_created or fetch_updated:
+                        try:
+                            master_args = self._build_master_sync_args()
+                            cust_stats = sync_customers_once(build_customer_sync_config(master_args))
+                            if cust_stats.get('ok', 0) > 0:
+                                logger.info("Customers synced: ok=%d, failed=%d",
+                                            cust_stats.get('ok', 0), cust_stats.get('failed', 0))
+                        except Exception as e:
+                            logger.error("Customer sync failed: %s", e, exc_info=True)
+                        try:
+                            master_args = self._build_master_sync_args()
+                            prod_stats = sync_products_once(build_product_sync_config(master_args))
+                            if prod_stats.get('ok', 0) > 0:
+                                logger.info("Products synced: ok=%d, failed=%d",
+                                            prod_stats.get('ok', 0), prod_stats.get('failed', 0))
+                        except Exception as e:
+                            logger.error("Product sync failed: %s", e, exc_info=True)
 
                     # Step 4: Sync unsynced DCs to Catalytics
                     dc_stats = {'ok': 0, 'failed': 0}

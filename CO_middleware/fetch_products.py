@@ -20,6 +20,8 @@ Special rules:
 import re
 import json
 import logging
+import logging.handlers
+from logging_utils import DatedDailyFileHandler
 from pathlib import Path
 from datetime import datetime
 
@@ -49,7 +51,7 @@ def _attach_file_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'product_fetch_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'product_fetch_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))

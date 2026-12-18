@@ -1,4 +1,5 @@
-﻿import logging
+﻿import io
+import logging
 import os
 import re
 import time
@@ -451,6 +452,49 @@ def get_ledgers(company_name: str, url: Optional[str] = None):
           <COLLECTION ISMODIFY="No" ISFIXED="No" ISINITIALIZE="Yes" ISOPTION="No" ISINTERNAL="No" NAME="Ledger">
             <TYPE>Ledger</TYPE>
             <NATIVEMETHOD>*</NATIVEMETHOD>
+          </COLLECTION>
+        </TDLMESSAGE>
+      </TDL>
+    </DESC>
+  </BODY>
+</ENVELOPE>
+"""
+    resp = send_request(xml, url)
+    return parse_ledgers_full(resp)
+
+
+def get_ledgers_lite(company_name: str, url: Optional[str] = None):
+    """Fetch ONLY lightweight change-detection fields for every ledger:
+    Name (element attribute), ALTERID, MASTERID, GUID, PARENT.
+
+    This is a TINY response (no addresses / GST / mailing nested lists), so it's
+    cheap for Tally to generate and for the middleware to parse. Used by the
+    incremental customer fetch to decide which customers actually changed (by
+    ALTERID) before pulling the heavy full details for only those few.
+    Returns the same dict shape as get_ledgers (via parse_ledgers_full), but each
+    dict carries only the requested fields.
+    """
+    xml = f"""
+<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Collection</TYPE>
+    <ID>LedgerLite</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVCURRENTCOMPANY>{company_name}</SVCURRENTCOMPANY>
+      </STATICVARIABLES>
+      <TDL>
+        <TDLMESSAGE>
+          <COLLECTION ISMODIFY="No" ISFIXED="No" ISINITIALIZE="Yes" ISOPTION="No" ISINTERNAL="No" NAME="LedgerLite">
+            <TYPE>Ledger</TYPE>
+            <NATIVEMETHOD>ALTERID</NATIVEMETHOD>
+            <NATIVEMETHOD>MASTERID</NATIVEMETHOD>
+            <NATIVEMETHOD>GUID</NATIVEMETHOD>
+            <NATIVEMETHOD>PARENT</NATIVEMETHOD>
           </COLLECTION>
         </TDLMESSAGE>
       </TDL>
@@ -968,11 +1012,24 @@ def parse_delivery_notes(response_xml: str):
             data["PARTYORDERDATE"] = order_date
 
         # "Other References" field â€” free text reference (e.g. "Delivery")
+        # IMPORTANT: Chennai Oxygen users type the challan-type code (C = Customer
+        # Pickup, D = From Delivery) into the field Tally exports as BASICORDERREF
+        # ("Order Ref"), NOT VOUCHERREFERENCE/REFERENCE2 (which are always empty here).
+        # OTHERREFERENCE is the backend's FIRST and authoritative challan-type signal,
+        # so if we leave it empty the backend can't see the C/D code and falls back to
+        # vehicle matching — which mis-resolves "D" to Customer Pickup when no vehicle
+        # matches. So carry BASICORDERREF/ORDERREF into OTHERREFERENCE when it is empty.
         other_ref = (
             voucher.findtext(".//VOUCHERREFERENCE") or
             voucher.findtext(".//REFERENCE2") or
             ""
         ).strip()
+        if not other_ref:
+            other_ref = (
+                voucher.findtext(".//BASICORDERREF") or
+                voucher.findtext(".//ORDERREF") or
+                ""
+            ).strip()
         if other_ref:
             data["OTHERREFERENCE"] = other_ref
 
@@ -1081,7 +1138,6 @@ def parse_ledgers_full(response_xml: str) -> List[Dict]:
     - ADDRESS.LIST (for primary address)
     """
     ledgers = []
-    root = ET.fromstring(_clean_invalid_char_refs(response_xml))
 
     def parse_nested_lists(element):
         """Recursively parse nested .LIST elements, handling multiple elements with same tag."""
@@ -1144,221 +1200,130 @@ def parse_ledgers_full(response_xml: str) -> List[Dict]:
 
         return (", ".join(addr_parts), extracted_email, extracted_phone)
 
-    # Parse from Collection-based response
-    for collection in root.findall(".//COLLECTION"):
-        for ledger in collection:
-            if ledger.tag == "LEDGER":
-                data = {}
+    # Per-ledger field extraction (logic unchanged). Factored out so the streaming
+    # parser can run it on one LEDGER element and immediately free that element.
+    def _extract_one(ledger):
+        data = {}
 
-                # Extract the NAME attribute from the LEDGER element
-                ledger_name = ledger.get("NAME", "")
-                if ledger_name:
-                    data["NAME"] = ledger_name
+        # Extract the NAME attribute from the LEDGER element
+        ledger_name = ledger.get("NAME", "")
+        if ledger_name:
+            data["NAME"] = ledger_name
 
-                # Parse all children including nested lists
-                for child in ledger:
-                    tag = child.tag.upper()
-                    if child.tag.endswith(".LIST"):
-                        list_name = tag.replace(".LIST", "_LIST")
-                        if list_name not in data:
-                            data[list_name] = []
-                        list_item = parse_nested_lists(child)
-                        if list_item:
-                            data[list_name].append(list_item)
-                    else:
-                        # Handle special character encoding
-                        text = (child.text or "").strip()
-                        if text:
-                            text = text.replace('&#4;', '').strip()
-                        data[tag] = text
+        # Parse all children including nested lists
+        for child in ledger:
+            tag = child.tag.upper()
+            if child.tag.endswith(".LIST"):
+                list_name = tag.replace(".LIST", "_LIST")
+                if list_name not in data:
+                    data[list_name] = []
+                list_item = parse_nested_lists(child)
+                if list_item:
+                    data[list_name].append(list_item)
+            else:
+                text = (child.text or "").strip()
+                if text:
+                    text = text.replace('&#4;', '').strip()
+                data[tag] = text
 
-                # Extract primary address from LEDMAILINGDETAILS.LIST (primary mailing details)
-                # This list contains the main mailing address with potentially embedded email/phone
-                for mailing_elem in ledger.findall("LEDMAILINGDETAILS.LIST"):
-                    # Get address from nested ADDRESS.LIST
-                    for addr_list in mailing_elem.findall("ADDRESS.LIST"):
-                        address_lines = extract_address_lines(addr_list)
-                        if address_lines:
-                            addr_str, extracted_email, extracted_phone = filter_address_parts(address_lines)
-                            if addr_str:
-                                data["PRIMARY_ADDRESS"] = addr_str
-                            if extracted_email and not data.get("EMAIL"):
-                                data["EMAIL"] = extracted_email
-                            if extracted_phone and not data.get("MOBILE"):
-                                data["MOBILE"] = extracted_phone
-                            break
-                    # Also get pincode, state, country from LEDMAILINGDETAILS.LIST
-                    pincode = (mailing_elem.findtext("PINCODE") or "").strip()
-                    state = (mailing_elem.findtext("STATE") or mailing_elem.findtext("PRIORSTATENAME") or "").strip()
-                    country = (mailing_elem.findtext("COUNTRY") or mailing_elem.findtext("COUNTRYNAME") or "").strip()
-                    if pincode and not data.get("PINCODE"):
-                        data["PINCODE"] = pincode
-                    if state and not data.get("STATE"):
-                        data["STATE"] = state
-                    if country and not data.get("COUNTRY"):
-                        data["COUNTRY"] = country
-                    break  # Use first LEDMAILINGDETAILS.LIST as primary
+        # Extract primary address from LEDMAILINGDETAILS.LIST (primary mailing details)
+        for mailing_elem in ledger.findall("LEDMAILINGDETAILS.LIST"):
+            for addr_list in mailing_elem.findall("ADDRESS.LIST"):
+                address_lines = extract_address_lines(addr_list)
+                if address_lines:
+                    addr_str, extracted_email, extracted_phone = filter_address_parts(address_lines)
+                    if addr_str:
+                        data["PRIMARY_ADDRESS"] = addr_str
+                    if extracted_email and not data.get("EMAIL"):
+                        data["EMAIL"] = extracted_email
+                    if extracted_phone and not data.get("MOBILE"):
+                        data["MOBILE"] = extracted_phone
+                    break
+            pincode = (mailing_elem.findtext("PINCODE") or "").strip()
+            state = (mailing_elem.findtext("STATE") or mailing_elem.findtext("PRIORSTATENAME") or "").strip()
+            country = (mailing_elem.findtext("COUNTRY") or mailing_elem.findtext("COUNTRYNAME") or "").strip()
+            if pincode and not data.get("PINCODE"):
+                data["PINCODE"] = pincode
+            if state and not data.get("STATE"):
+                data["STATE"] = state
+            if country and not data.get("COUNTRY"):
+                data["COUNTRY"] = country
+            break  # Use first LEDMAILINGDETAILS.LIST as primary
 
-                # Fallback: try direct ADDRESS.LIST at ledger level
-                if not data.get("PRIMARY_ADDRESS"):
-                    for addr_list in ledger.findall("ADDRESS.LIST"):
-                        address_lines = extract_address_lines(addr_list)
-                        if address_lines:
-                            addr_str, extracted_email, extracted_phone = filter_address_parts(address_lines)
-                            if addr_str:
-                                data["PRIMARY_ADDRESS"] = addr_str
-                            if extracted_email and not data.get("EMAIL"):
-                                data["EMAIL"] = extracted_email
-                            if extracted_phone and not data.get("MOBILE"):
-                                data["MOBILE"] = extracted_phone
-                            break
+        # Fallback: try direct ADDRESS.LIST at ledger level
+        if not data.get("PRIMARY_ADDRESS"):
+            for addr_list in ledger.findall("ADDRESS.LIST"):
+                address_lines = extract_address_lines(addr_list)
+                if address_lines:
+                    addr_str, extracted_email, extracted_phone = filter_address_parts(address_lines)
+                    if addr_str:
+                        data["PRIMARY_ADDRESS"] = addr_str
+                    if extracted_email and not data.get("EMAIL"):
+                        data["EMAIL"] = extracted_email
+                    if extracted_phone and not data.get("MOBILE"):
+                        data["MOBILE"] = extracted_phone
+                    break
 
-                # Extract delivery addresses from LEDMULTIADDRESSLIST.LIST
-                delivery_addresses = []
-                for multi_addr_elem in ledger.findall("LEDMULTIADDRESSLIST.LIST"):
-                    addr_info = {
-                        "name": (multi_addr_elem.findtext("ADDRESSNAME") or multi_addr_elem.findtext("MAILINGNAME") or "").strip(),
-                        "address": "",
-                        "state": (multi_addr_elem.findtext("STATE") or multi_addr_elem.findtext("PRIORSTATENAME") or "").strip(),
-                        "country": (multi_addr_elem.findtext("COUNTRYNAME") or multi_addr_elem.findtext("COUNTRY") or "").strip(),
-                        "pincode": (multi_addr_elem.findtext("PINCODE") or "").strip(),
-                        "gstin": (multi_addr_elem.findtext("PARTYGSTIN") or "").strip(),
-                    }
-                    # Get address from nested ADDRESS.LIST
-                    for addr_list in multi_addr_elem.findall("ADDRESS.LIST"):
-                        address_lines = extract_address_lines(addr_list)
-                        if address_lines:
-                            # Filter email/phone from delivery addresses too
-                            addr_str, _, _ = filter_address_parts(address_lines)
-                            if addr_str:
-                                addr_info["address"] = addr_str
-                            break
-                    if addr_info["address"] or addr_info["name"]:
-                        delivery_addresses.append(addr_info)
-                if delivery_addresses:
-                    data["DELIVERY_ADDRESSES"] = delivery_addresses
+        # Extract delivery addresses from LEDMULTIADDRESSLIST.LIST
+        delivery_addresses = []
+        for multi_addr_elem in ledger.findall("LEDMULTIADDRESSLIST.LIST"):
+            addr_info = {
+                "name": (multi_addr_elem.findtext("ADDRESSNAME") or multi_addr_elem.findtext("MAILINGNAME") or "").strip(),
+                "address": "",
+                "state": (multi_addr_elem.findtext("STATE") or multi_addr_elem.findtext("PRIORSTATENAME") or "").strip(),
+                "country": (multi_addr_elem.findtext("COUNTRYNAME") or multi_addr_elem.findtext("COUNTRY") or "").strip(),
+                "pincode": (multi_addr_elem.findtext("PINCODE") or "").strip(),
+                "gstin": (multi_addr_elem.findtext("PARTYGSTIN") or "").strip(),
+            }
+            for addr_list in multi_addr_elem.findall("ADDRESS.LIST"):
+                address_lines = extract_address_lines(addr_list)
+                if address_lines:
+                    addr_str, _, _ = filter_address_parts(address_lines)
+                    if addr_str:
+                        addr_info["address"] = addr_str
+                    break
+            if addr_info["address"] or addr_info["name"]:
+                delivery_addresses.append(addr_info)
+        if delivery_addresses:
+            data["DELIVERY_ADDRESSES"] = delivery_addresses
 
-                # Extract GSTIN from LEDGSTREGDETAILS.LIST if not already set
-                if not data.get("GSTIN"):
-                    for gst_elem in ledger.findall("LEDGSTREGDETAILS.LIST"):
-                        gstin = (gst_elem.findtext("GSTIN") or "").strip()
-                        if gstin:
-                            data["GSTIN"] = gstin
-                            break
+        # Extract GSTIN from LEDGSTREGDETAILS.LIST if not already set
+        if not data.get("GSTIN"):
+            for gst_elem in ledger.findall("LEDGSTREGDETAILS.LIST"):
+                gstin = (gst_elem.findtext("GSTIN") or "").strip()
+                if gstin:
+                    data["GSTIN"] = gstin
+                    break
 
-                # Extract email and phone
-                data["EMAIL"] = data.get("EMAIL", "") or data.get("LEDGEREMAIL", "") or data.get("EMAILID", "")
-                data["MOBILE"] = data.get("LEDGERMOBILE", "") or data.get("MOBILE", "") or data.get("PHONENUMBER", "")
-                data["PAN"] = data.get("INCOMETAXNUMBER", "") or data.get("PANNUMBER", "")
-                data["GSTIN"] = data.get("GSTIN", "") or data.get("PARTYGSTIN", "") or data.get("GSTREGISTRATION", "")
-                data["STATE"] = data.get("PRIORSTATENAME", "") or data.get("STATENAME", "") or data.get("LEDSTATENAME", "")
-                data["COUNTRY"] = data.get("COUNTRYNAME", "") or data.get("COUNTRYOFRESIDENCE", "")
-                data["PINCODE"] = data.get("PINCODE", "") or data.get("LEDGERPINCODE", "")
+        # Extract email and phone
+        data["EMAIL"] = data.get("EMAIL", "") or data.get("LEDGEREMAIL", "") or data.get("EMAILID", "")
+        data["MOBILE"] = data.get("LEDGERMOBILE", "") or data.get("MOBILE", "") or data.get("PHONENUMBER", "")
+        data["PAN"] = data.get("INCOMETAXNUMBER", "") or data.get("PANNUMBER", "")
+        data["GSTIN"] = data.get("GSTIN", "") or data.get("PARTYGSTIN", "") or data.get("GSTREGISTRATION", "")
+        data["STATE"] = data.get("PRIORSTATENAME", "") or data.get("STATENAME", "") or data.get("LEDSTATENAME", "")
+        data["COUNTRY"] = data.get("COUNTRYNAME", "") or data.get("COUNTRYOFRESIDENCE", "")
+        data["PINCODE"] = data.get("PINCODE", "") or data.get("LEDGERPINCODE", "")
+        return data
 
-                ledgers.append(data)
-
-    # Fallback: try direct LEDGER search if no ledgers found
-    if not ledgers:
-        for ledger in root.findall(".//LEDGER"):
-            data = {}
-            ledger_name = ledger.get("NAME", "")
-            if ledger_name:
-                data["NAME"] = ledger_name
-
-            for child in ledger:
-                tag = child.tag.upper()
-                if child.tag.endswith(".LIST"):
-                    list_name = tag.replace(".LIST", "_LIST")
-                    if list_name not in data:
-                        data[list_name] = []
-                    list_item = parse_nested_lists(child)
-                    if list_item:
-                        data[list_name].append(list_item)
-                else:
-                    text = (child.text or "").strip()
-                    if text:
-                        text = text.replace('&#4;', '').strip()
-                    data[tag] = text
-
-            # Extract primary address from LEDMAILINGDETAILS.LIST (primary mailing details)
-            for mailing_elem in ledger.findall("LEDMAILINGDETAILS.LIST"):
-                for addr_list in mailing_elem.findall("ADDRESS.LIST"):
-                    address_lines = extract_address_lines(addr_list)
-                    if address_lines:
-                        addr_str, extracted_email, extracted_phone = filter_address_parts(address_lines)
-                        if addr_str:
-                            data["PRIMARY_ADDRESS"] = addr_str
-                        if extracted_email and not data.get("EMAIL"):
-                            data["EMAIL"] = extracted_email
-                        if extracted_phone and not data.get("MOBILE"):
-                            data["MOBILE"] = extracted_phone
-                        break
-                # Get pincode, state, country from LEDMAILINGDETAILS.LIST
-                pincode = (mailing_elem.findtext("PINCODE") or "").strip()
-                state = (mailing_elem.findtext("STATE") or mailing_elem.findtext("PRIORSTATENAME") or "").strip()
-                country = (mailing_elem.findtext("COUNTRY") or mailing_elem.findtext("COUNTRYNAME") or "").strip()
-                if pincode and not data.get("PINCODE"):
-                    data["PINCODE"] = pincode
-                if state and not data.get("STATE"):
-                    data["STATE"] = state
-                if country and not data.get("COUNTRY"):
-                    data["COUNTRY"] = country
-                break  # Use first LEDMAILINGDETAILS.LIST as primary
-
-            # Fallback: try direct ADDRESS.LIST at ledger level
-            if not data.get("PRIMARY_ADDRESS"):
-                for addr_list in ledger.findall("ADDRESS.LIST"):
-                    address_lines = extract_address_lines(addr_list)
-                    if address_lines:
-                        addr_str, extracted_email, extracted_phone = filter_address_parts(address_lines)
-                        if addr_str:
-                            data["PRIMARY_ADDRESS"] = addr_str
-                        if extracted_email and not data.get("EMAIL"):
-                            data["EMAIL"] = extracted_email
-                        if extracted_phone and not data.get("MOBILE"):
-                            data["MOBILE"] = extracted_phone
-                        break
-
-            # Extract delivery addresses from LEDMULTIADDRESSLIST.LIST
-            delivery_addresses = []
-            for multi_addr_elem in ledger.findall("LEDMULTIADDRESSLIST.LIST"):
-                addr_info = {
-                    "name": (multi_addr_elem.findtext("ADDRESSNAME") or multi_addr_elem.findtext("MAILINGNAME") or "").strip(),
-                    "address": "",
-                    "state": (multi_addr_elem.findtext("STATE") or multi_addr_elem.findtext("PRIORSTATENAME") or "").strip(),
-                    "country": (multi_addr_elem.findtext("COUNTRYNAME") or multi_addr_elem.findtext("COUNTRY") or "").strip(),
-                    "pincode": (multi_addr_elem.findtext("PINCODE") or "").strip(),
-                    "gstin": (multi_addr_elem.findtext("PARTYGSTIN") or "").strip(),
-                }
-                for addr_list in multi_addr_elem.findall("ADDRESS.LIST"):
-                    address_lines = extract_address_lines(addr_list)
-                    if address_lines:
-                        addr_str, _, _ = filter_address_parts(address_lines)
-                        if addr_str:
-                            addr_info["address"] = addr_str
-                        break
-                if addr_info["address"] or addr_info["name"]:
-                    delivery_addresses.append(addr_info)
-            if delivery_addresses:
-                data["DELIVERY_ADDRESSES"] = delivery_addresses
-
-            # Extract GSTIN from LEDGSTREGDETAILS.LIST if not already set
-            if not data.get("GSTIN"):
-                for gst_elem in ledger.findall("LEDGSTREGDETAILS.LIST"):
-                    gstin = (gst_elem.findtext("GSTIN") or "").strip()
-                    if gstin:
-                        data["GSTIN"] = gstin
-                        break
-
-            data["EMAIL"] = data.get("EMAIL", "") or data.get("LEDGEREMAIL", "") or data.get("EMAILID", "")
-            data["MOBILE"] = data.get("LEDGERMOBILE", "") or data.get("MOBILE", "") or data.get("PHONENUMBER", "")
-            data["PAN"] = data.get("INCOMETAXNUMBER", "") or data.get("PANNUMBER", "")
-            data["GSTIN"] = data.get("GSTIN", "") or data.get("PARTYGSTIN", "") or data.get("GSTREGISTRATION", "")
-            data["STATE"] = data.get("PRIORSTATENAME", "") or data.get("STATENAME", "") or data.get("LEDSTATENAME", "")
-            data["COUNTRY"] = data.get("COUNTRYNAME", "") or data.get("COUNTRYOFRESIDENCE", "")
-            data["PINCODE"] = data.get("PINCODE", "") or data.get("LEDGERPINCODE", "")
-
-            ledgers.append(data)
+    # Stream the response one LEDGER at a time. iterparse builds each element
+    # incrementally; we extract then elem.clear() to free its subtree, so peak RAM
+    # stays flat no matter how many ledgers (or how much per-ledger data) Tally
+    # returns — instead of holding the entire DOM via ET.fromstring. Matching ANY
+    # LEDGER element also covers the old "collection" and "direct LEDGER" fallbacks.
+    cleaned = _clean_invalid_char_refs(response_xml)
+    try:
+        for _event, elem in ET.iterparse(io.StringIO(cleaned), events=("end",)):
+            if elem.tag == "LEDGER":
+                # Only named ledgers are real customers (matches the previous
+                # collection-based behaviour; empty-name ledgers are skipped by
+                # fetch_customers anyway). Clear every LEDGER to free its subtree.
+                if elem.get("NAME"):
+                    ledgers.append(_extract_one(elem))
+                elem.clear()
+    except ET.ParseError:
+        logger.exception("Failed to stream-parse ledgers XML response")
+    finally:
+        del cleaned
 
     return ledgers
 

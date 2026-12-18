@@ -205,6 +205,9 @@ def connect(db_path: str) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")  # Write-Ahead Logging for better concurrency
+    # synchronous=NORMAL: safe with WAL, avoids a disk fsync on every commit (prevents
+    # disk thrashing / system hang during large per-row-commit fetches).
+    conn.execute("PRAGMA synchronous = NORMAL")
     conn.execute("PRAGMA busy_timeout = 120000")  # 120 second busy timeout
     return conn
 
@@ -704,6 +707,12 @@ class Database:
         self.conn = sqlite3.connect(db_path, timeout=120.0, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
+        # synchronous=NORMAL (safe with WAL — no corruption, only risks the last txn
+        # on power loss) avoids an fsync on EVERY commit. insert_customer/update_customer
+        # commit per row, so a ~1500-customer fetch would otherwise fire ~1500 fsyncs
+        # and thrash a normal PC's disk (system slows down / hangs). NORMAL collapses
+        # that to periodic WAL checkpoints.
+        self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=120000")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self._create_tables()
@@ -776,7 +785,7 @@ class Database:
         Tally's ALTERID (bumped on ANY edit to the ledger master, incl. address changes),
         with data_json / delivery_addresses_json as a safety net."""
         existing = self.query(
-            "SELECT data_json, delivery_addresses_json, alter_id FROM customers WHERE id = ?",
+            "SELECT data_json, delivery_addresses_json, alter_id, tally_company FROM customers WHERE id = ?",
             (customer_id,),
         )
         stored_alter = str(existing['alter_id']) if (existing and existing['alter_id']) else ''
@@ -784,9 +793,13 @@ class Database:
         # Only treat an ALTERID mismatch as a change once we already have a stored value,
         # so backfilling this column for pre-existing rows doesn't force a mass re-sync.
         alter_changed = bool(stored_alter) and stored_alter != new_alter
+        # A company change (financial-year rollover re-own) counts as a change, so the
+        # customer's tally_company is moved to the active company and it re-syncs.
+        company_changed = bool(existing) and (existing['tally_company'] or '') != (data.get('tally_company') or '')
         data_changed = (
             not existing
             or alter_changed
+            or company_changed
             or existing['data_json'] != data.get('data_json')
             or (existing['delivery_addresses_json'] or '') != (data.get('delivery_addresses_json') or '')
         )
@@ -794,7 +807,7 @@ class Database:
         if data_changed:
             self.execute("""
                 UPDATE customers
-                SET tally_guid = ?, name = ?, gstin = ?, pan = ?,
+                SET tally_guid = ?, name = ?, tally_company = ?, gstin = ?, pan = ?,
                     address = ?, state = ?, city = ?, pincode = ?,
                     phone = ?, email = ?, delivery_addresses_json = ?,
                     alter_id = ?, data_json = ?,
@@ -804,6 +817,7 @@ class Database:
             """, (
                 data.get('tally_guid'),
                 data.get('name'),
+                data.get('tally_company'),
                 data.get('gstin'),
                 data.get('pan'),
                 data.get('address'),
@@ -821,9 +835,9 @@ class Database:
             # Data unchanged — refresh metadata + backfill alter_id, keep is_synced as-is
             self.execute("""
                 UPDATE customers
-                SET tally_guid = ?, alter_id = ?, last_updated_at = CURRENT_TIMESTAMP
+                SET tally_guid = ?, tally_company = ?, alter_id = ?, last_updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
-            """, (data.get('tally_guid'), new_alter, customer_id))
+            """, (data.get('tally_guid'), data.get('tally_company'), new_alter, customer_id))
 
     # ========================================================================
     # PRODUCT OPERATIONS

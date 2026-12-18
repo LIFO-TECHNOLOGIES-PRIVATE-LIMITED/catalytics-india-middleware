@@ -1,0 +1,6 @@
+{
+    "category":5,
+    "version": "1.0.2",
+    "name": "KRR Air Gas Middleware",
+    "_todo": "Set 'category' (1-4) to KRR AIR GAS's update channel from the CATalytics backend team. While 0, auto-update is disabled."
+}

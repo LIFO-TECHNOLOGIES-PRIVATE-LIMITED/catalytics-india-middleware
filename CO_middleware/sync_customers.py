@@ -6,7 +6,9 @@ Matches arasan_gas sync_to_catalytics.sync_customers() logic.
 import argparse
 import json
 import logging
+import logging.handlers
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -21,7 +23,7 @@ import requests
 import config as cfg
 from config import config, BASE_DIR
 from db import Database
-from logging_utils import setup_logging
+from logging_utils import setup_logging, DatedDailyFileHandler
 from sync_catalytics import create_auto_ticket
 
 DEFAULT_ENV_PATH = cfg.resolve_env_path(os.path.dirname(__file__))
@@ -34,7 +36,7 @@ def _attach_file_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'customer_sync_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'customer_sync_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
@@ -140,6 +142,7 @@ def run_once(config: SyncConfig) -> Dict[str, int]:
     total_ok = 0
     total_fail = 0
     failed_items = []
+    pending = []  # (customer_id, name, ledger) built below, then sent in batches
 
     for customer in customers:
         customer_id = customer['id']
@@ -205,24 +208,14 @@ def run_once(config: SyncConfig) -> Dict[str, int]:
             if tally_guid:
                 ledger['GUID'] = tally_guid
 
-            request_payload = {'entity_id': config.entity_id, 'ledger': ledger}
+            # Keep a per-row audit of this customer's single-ledger request form.
+            single_payload = {'entity_id': config.entity_id, 'ledger': ledger}
             if config.company:
-                request_payload['company_name'] = config.company
-
-            # Log enriched fields
-            logger.info(
-                f"  GSTIN={gstin or 'N/A'}, phone={phone or 'N/A'}, "
-                f"email={email or 'N/A'}, state={state or 'N/A'}, "
-                f"pincode={pincode or 'N/A'}, "
-                f"delivery_addresses={len(json.loads(delivery_addresses_json)) if delivery_addresses_json else 0}"
-            )
-
-            # Save sync_request_json before sending
-            request_json = json.dumps(request_payload)
+                single_payload['company_name'] = config.company
             try:
                 db.execute(
                     "UPDATE customers SET sync_request_json = ? WHERE id = ?",
-                    (request_json, customer_id)
+                    (json.dumps(single_payload), customer_id)
                 )
             except Exception as _e:
                 logger.warning(f"Could not save sync_request_json for '{name}': {_e}")
@@ -232,64 +225,75 @@ def run_once(config: SyncConfig) -> Dict[str, int]:
                 db.mark_customer_sync_failed(customer_id, 'dry_run')
                 continue
 
-            resp = requests.post(endpoint, json=request_payload, headers=headers, timeout=30)
-            total_sent += 1
-
-            if resp.status_code in (200, 201):
-                result = resp.json()
-                response_json = json.dumps(result)
-
-                if result.get('status') != 'success':
-                    raise ValueError(f"API returned non-success: {result.get('message')}")
-
-                data = result.get('data', {})
-                created = data.get('created', 0)
-                updated = data.get('updated', 0)
-                errors = data.get('errors', 0)
-
-                if errors > 0:
-                    results_list = data.get('results', [{}])
-                    if results_list and isinstance(results_list, list):
-                        first = results_list[0]
-                        error_type = first.get('error_type', '')
-                        error_details = first.get('error_details') or first.get('message', 'Unknown error')
-                        error_msg = f"{error_type}: {error_details}" if error_type else str(error_details)
-                    else:
-                        error_msg = 'Unknown error'
-                    raise ValueError(f"API error: {error_msg}")
-
-                if created == 0 and updated == 0:
-                    raise ValueError("Customer not created or updated")
-
-                catalytics_id = None
-
-                db.mark_customer_synced(customer_id, catalytics_id, response_json)
-                total_ok += 1
-                logger.info(
-                    f"SUCCESS: '{name}' synced "
-                    f"(SQLite ID={customer_id}, GUID={tally_guid or 'N/A'}, "
-                    f"GSTIN={gstin or 'N/A'}, "
-                    f"status={'created' if created else 'updated'})"
-                )
-            else:
-                error_msg = f"HTTP {resp.status_code}"
-                error_response_json = None
-                try:
-                    error_result = resp.json()
-                    error_response_json = json.dumps(error_result)
-                    error_msg = f"{error_msg} - {error_result.get('message', resp.text[:200])}"
-                except Exception:
-                    pass
-                logger.error(f"Sync failed for '{name}': {error_msg}")
-                db.mark_customer_sync_failed(customer_id, error_msg, error_response_json)
-                failed_items.append(f"'{name}': {error_msg}")
-                total_fail += 1
+            # Defer the send — customers go out in batches (below).
+            pending.append((customer_id, name, ledger))
 
         except Exception as e:
-            logger.error(f"Error syncing '{name}': {e}", exc_info=True)
+            logger.error(f"Error preparing customer '{name}': {e}", exc_info=True)
             db.mark_customer_sync_failed(customer_id, str(e))
             failed_items.append(f"'{name}': {e}")
             total_fail += 1
+
+    # ---- Batched + parallel send ----
+    # Each HTTP request carries up to `batch_size` customers; the backend processes
+    # each ledger atomically and returns an ordered results list. Requests are sent
+    # concurrently (SYNC_WORKERS at a time) because the backend's per-customer DB
+    # work, not the network, is the bottleneck. Worker threads only POST+parse; all
+    # SQLite result-marking stays on the main thread (writes are single-threaded).
+    batch_size = max(1, int(getattr(config, 'batch_size', 50) or 50))
+    workers = max(1, cfg.get_env_int("SYNC_WORKERS", 6) or 6)
+    batches = [pending[i:i + batch_size] for i in range(0, len(pending), batch_size)]
+
+    def _post_customer_batch(_chunk):
+        """Worker thread: POST one batch, return [(id, name, ok, detail), ...]."""
+        _request = {'entity_id': config.entity_id, 'ledgers': [c[2] for c in _chunk]}
+        if config.company:
+            _request['company_name'] = config.company
+        try:
+            _resp = requests.post(endpoint, json=_request, headers=headers, timeout=180)
+        except Exception as _e:
+            return [(cid, nm, False, str(_e)) for cid, nm, _ in _chunk]
+        if _resp.status_code not in (200, 201):
+            _m = f"HTTP {_resp.status_code}"
+            try:
+                _m = f"{_m} - {_resp.json().get('message', _resp.text[:200])}"
+            except Exception:
+                pass
+            return [(cid, nm, False, _m) for cid, nm, _ in _chunk]
+        try:
+            _result = _resp.json()
+        except Exception as _e:
+            return [(cid, nm, False, f"bad JSON: {_e}") for cid, nm, _ in _chunk]
+        if _result.get('status') != 'success':
+            _m = f"API non-success: {_result.get('message')}"
+            return [(cid, nm, False, _m) for cid, nm, _ in _chunk]
+        _results = (_result.get('data') or {}).get('results') or []
+        _out = []
+        for _i, (cid, nm, _led) in enumerate(_chunk):
+            _r = _results[_i] if _i < len(_results) else {}
+            _st = (_r.get('status') or '').lower()
+            if _st in ('created', 'updated'):
+                _out.append((cid, nm, True, json.dumps(_r)))
+            else:
+                _emsg = (f"{_r.get('error_type', '')}: "
+                         f"{_r.get('error_details') or _r.get('message', '')}").strip(': ') or _st or 'not created/updated'
+                _out.append((cid, nm, False, _emsg))
+        return _out
+
+    if batches:
+        logger.info("Syncing %d customers in %d batch(es) of up to %d (%d parallel)...",
+                    len(pending), len(batches), batch_size, workers)
+    with ThreadPoolExecutor(max_workers=workers) as _ex:
+        for _outcomes in _ex.map(_post_customer_batch, batches):
+            for _cid, _cname, _ok, _detail in _outcomes:
+                total_sent += 1
+                if _ok:
+                    db.mark_customer_synced(_cid, None, _detail)
+                    total_ok += 1
+                else:
+                    db.mark_customer_sync_failed(_cid, _detail)
+                    failed_items.append(f"'{_cname}': {_detail}")
+                    total_fail += 1
 
     logger.info("-" * 60)
     logger.info("CUSTOMER SYNC SUMMARY")

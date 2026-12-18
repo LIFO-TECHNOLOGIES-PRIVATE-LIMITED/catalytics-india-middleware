@@ -11,6 +11,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 
 from config import config, BASE_DIR
+from logging_utils import DatedDailyFileHandler
 from db import Database, json_dumps, json_loads, sha256_text
 from tally_client import TallyClient
 from fetch_products import parse_stock_item_name, _PRODUCT_VARIANTS
@@ -37,7 +38,7 @@ def _attach_invoice_fetch_file_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'invoice_fetch_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'invoice_fetch_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
@@ -87,7 +88,7 @@ def _attach_invoice_fetch_error_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'invoice_fetch_error_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'invoice_fetch_error_file'
     fh.setLevel(logging.ERROR)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))

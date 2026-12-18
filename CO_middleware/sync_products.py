@@ -7,7 +7,9 @@ Uses pre-parsed fields (product_master_name, variant_name, unit_name, etc.)
 import argparse
 import json
 import logging
+import logging.handlers
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -22,7 +24,7 @@ import requests
 import config as cfg
 from config import config, BASE_DIR
 from db import Database
-from logging_utils import setup_logging
+from logging_utils import setup_logging, DatedDailyFileHandler
 from sync_catalytics import create_auto_ticket
 
 DEFAULT_ENV_PATH = cfg.resolve_env_path(os.path.dirname(__file__))
@@ -35,7 +37,7 @@ def _attach_file_handler():
     for handler in logger.handlers:
         if getattr(handler, 'name', '') == 'product_sync_file':
             return
-    fh = logging.FileHandler(log_path, encoding='utf-8')
+    fh = DatedDailyFileHandler(log_path, encoding='utf-8')
     fh.name = 'product_sync_file'
     fh.setLevel(logging.INFO)
     fh.setFormatter(logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S'))
@@ -112,6 +114,7 @@ def run_once(sync_config: SyncConfig) -> Dict[str, int]:
     total_ok = 0
     total_fail = 0
     failed_items = []
+    pending = []  # (product_id, name, item) built below, then sent in batches
 
     for product in products:
         product_id = product['id']
@@ -147,8 +150,7 @@ def run_once(sync_config: SyncConfig) -> Dict[str, int]:
                 except Exception:
                     pass
 
-            payload = {
-                'entity_id': sync_config.entity_id,
+            item = {
                 'stock_item_name': name,
                 'product_master_name': product_master_name,
                 'unit_master_name': unit_name,
@@ -166,20 +168,11 @@ def run_once(sync_config: SyncConfig) -> Dict[str, int]:
                 'tally_company': company,
             }
 
-            logger.info(
-                f"  Payload: product={product_master_name}, "
-                f"variant={variant_name}, unit={unit_name}, "
-                f"type={product_type_code}({product_type_name}), "
-                f"HSN={product['hsn_code']}, GST={product['gst_rate']}%, "
-                f"GUID={guid or 'N/A'}"
-            )
-
-            # Save request payload to DB before sending (for debugging/audit)
-            request_json = json.dumps(payload)
+            # Per-row audit: single-item request form.
             try:
                 db.execute(
                     "UPDATE products SET sync_request_json = ? WHERE id = ?",
-                    (request_json, product_id)
+                    (json.dumps({'entity_id': sync_config.entity_id, **item}), product_id)
                 )
             except Exception as _e:
                 logger.warning(f"Failed to save sync_request_json for '{name}': {_e}")
@@ -189,57 +182,70 @@ def run_once(sync_config: SyncConfig) -> Dict[str, int]:
                 db.mark_product_sync_failed(product_id, 'dry_run')
                 continue
 
-            resp = requests.post(endpoint, json=payload, headers=headers, timeout=30)
-            total_sent += 1
-
-            if resp.status_code in (200, 201):
-                result = resp.json()
-                response_json = json.dumps(result)
-
-                if result.get('status') != 'success':
-                    raise ValueError(f"API returned non-success: {result.get('message')}")
-
-                data = result.get('data', {})
-                created = data.get('created', 0)
-                updated = data.get('updated', 0)
-                errors = data.get('errors', 0)
-
-                if errors > 0:
-                    results_list = data.get('results', [{}])
-                    error_msg = results_list[0].get('message', 'Unknown error') if results_list else 'Unknown error'
-                    raise ValueError(f"API error: {error_msg}")
-
-                if created == 0 and updated == 0:
-                    raise ValueError("Product not created or updated")
-
-                catalytics_id = None
-
-                db.mark_product_synced(product_id, catalytics_id, response_json)
-                total_ok += 1
-                logger.info(
-                    f"SUCCESS: '{name}' synced "
-                    f"(SQLite ID={product_id}, GUID={guid or 'N/A'}, "
-                    f"status={'created' if created else 'updated'})"
-                )
-            else:
-                error_msg = f"HTTP {resp.status_code}"
-                error_response_json = None
-                try:
-                    error_result = resp.json()
-                    error_response_json = json.dumps(error_result)
-                    error_msg = f"{error_msg} - {error_result.get('message', resp.text[:200])}"
-                except Exception:
-                    pass
-                logger.error(f"Sync failed for '{name}': {error_msg}")
-                db.mark_product_sync_failed(product_id, error_msg, error_response_json)
-                failed_items.append(f"'{name}': {error_msg}")
-                total_fail += 1
+            # Defer the send — products go out in batches (below).
+            pending.append((product_id, name, item))
 
         except Exception as e:
-            logger.error(f"Error syncing '{name}': {e}", exc_info=True)
+            logger.error(f"Error preparing product '{name}': {e}", exc_info=True)
             db.mark_product_sync_failed(product_id, str(e))
             failed_items.append(f"'{name}': {e}")
             total_fail += 1
+
+    # ---- Batched + parallel send ----
+    # Same strategy as customer sync: up to `batch_size` products per HTTP request,
+    # SYNC_WORKERS requests in flight at once. Worker threads only POST+parse; all
+    # SQLite result-marking happens on the main thread (single-threaded writes).
+    batch_size = max(1, int(getattr(sync_config, 'batch_size', 50) or 50))
+    workers = max(1, cfg.get_env_int("SYNC_WORKERS", 6) or 6)
+    batches = [pending[i:i + batch_size] for i in range(0, len(pending), batch_size)]
+
+    def _post_product_batch(_chunk):
+        """Worker thread: POST one batch, return [(id, name, ok, detail), ...]."""
+        _request = {'entity_id': sync_config.entity_id, 'products': [p[2] for p in _chunk]}
+        try:
+            _resp = requests.post(endpoint, json=_request, headers=headers, timeout=180)
+        except Exception as _e:
+            return [(pid, nm, False, str(_e)) for pid, nm, _ in _chunk]
+        if _resp.status_code not in (200, 201):
+            _m = f"HTTP {_resp.status_code}"
+            try:
+                _m = f"{_m} - {_resp.json().get('message', _resp.text[:200])}"
+            except Exception:
+                pass
+            return [(pid, nm, False, _m) for pid, nm, _ in _chunk]
+        try:
+            _result = _resp.json()
+        except Exception as _e:
+            return [(pid, nm, False, f"bad JSON: {_e}") for pid, nm, _ in _chunk]
+        if _result.get('status') != 'success':
+            _m = f"API non-success: {_result.get('message')}"
+            return [(pid, nm, False, _m) for pid, nm, _ in _chunk]
+        _results = (_result.get('data') or {}).get('results') or []
+        _out = []
+        for _i, (pid, nm, _it) in enumerate(_chunk):
+            _r = _results[_i] if _i < len(_results) else {}
+            _st = (_r.get('status') or '').lower()
+            if _st in ('created', 'updated'):
+                _out.append((pid, nm, True, json.dumps(_r)))
+            else:
+                _emsg = (_r.get('message') or _r.get('error_details') or _st or 'not created/updated')
+                _out.append((pid, nm, False, _emsg))
+        return _out
+
+    if batches:
+        logger.info("Syncing %d products in %d batch(es) of up to %d (%d parallel)...",
+                    len(pending), len(batches), batch_size, workers)
+    with ThreadPoolExecutor(max_workers=workers) as _ex:
+        for _outcomes in _ex.map(_post_product_batch, batches):
+            for _pid, _pname, _ok, _detail in _outcomes:
+                total_sent += 1
+                if _ok:
+                    db.mark_product_synced(_pid, None, _detail)
+                    total_ok += 1
+                else:
+                    db.mark_product_sync_failed(_pid, _detail)
+                    failed_items.append(f"'{_pname}': {_detail}")
+                    total_fail += 1
 
     logger.info("-" * 60)
     logger.info("PRODUCT SYNC SUMMARY")
