@@ -19,11 +19,22 @@ logs/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.lock
+automation_state.json
 
 # Build artifacts
 build/
 dist/
 release/
+*.zip
+*.exe
+*.pkg
+*.manifest
+
+# Tests (source kept on disk, excluded from git)
+test_*.py
+*_test.py
+tests/
 
 # OS files
 Thumbs.db
